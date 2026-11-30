@@ -1,0 +1,554 @@
+# ==============================================================================
+# app.py — Autonomous Parking RL Interactive Prototype (Streamlit)
+# ==============================================================================
+import os
+import pickle
+import time
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import streamlit as st
+
+st.set_page_config(page_title="Autonomous Parking RL Prototype", layout="wide")
+
+ACTION_NAMES_4 = ["UP", "DOWN", "LEFT", "RIGHT"]
+ACTION_NAMES_5 = ["UP", "DOWN", "LEFT", "RIGHT", "WAIT"]
+DELTAS = {0: (-1, 0), 1: (1, 0), 2: (0, -1), 3: (0, 1), 4: (0, 0)}
+
+
+# ------------------------------------------------------------------------------
+# 1. Load Exported Models & Helper Inference
+# ------------------------------------------------------------------------------
+@st.cache_resource
+def load_bundle(path="parking_demo_bundle.pkl"):
+    if not os.path.exists(path):
+        return None
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
+
+def predict_dqn_q(feat, bundle):
+    """Fast pure-NumPy forward pass using exported Double DQN weights."""
+    w = bundle["dqn_weights"]
+    if bundle["dqn_backend"] == "PyTorch":
+        z1 = feat @ w["net.0.weight"].T + w["net.0.bias"]
+        h1 = np.maximum(0.0, z1)
+        z2 = h1 @ w["net.2.weight"].T + w["net.2.bias"]
+        h2 = np.maximum(0.0, z2)
+        return h2 @ w["net.4.weight"].T + w["net.4.bias"]
+    else:
+        z1 = feat @ w["W1"] + w["b1"]
+        h1 = np.maximum(0.0, z1)
+        z2 = h1 @ w["W2"] + w["b2"]
+        h2 = np.maximum(0.0, z2)
+        return h2 @ w["W3"] + w["b3"]
+
+
+def get_static_q_value(q_dict, state, n_actions=4):
+    if state in q_dict:
+        return np.asarray(q_dict[state], dtype=np.float64)
+    return np.zeros(n_actions, dtype=np.float64)
+
+
+def blend_q_vector(q1, q2, w_ql=0.5):
+    def _norm(v):
+        rng = np.max(v) - np.min(v)
+        return (v - np.min(v)) / rng if rng > 1e-8 else np.zeros_like(v)
+    return w_ql * _norm(q1) + (1.0 - w_ql) * _norm(q2)
+
+
+# ------------------------------------------------------------------------------
+# 2. Lightweight Simulation Rollout Generators (Static + Dynamic Pedestrian)
+# ------------------------------------------------------------------------------
+def rollout_static_episode(layout, bundle, policy_mode="Hybrid Ensemble",
+                           w_ql=0.5, slip_prob=0.15, dropout_rate=0.20,
+                           handler="dead_reckoning", seed=42, max_steps=80):
+    grid = [list(r) for r in layout]
+    rows, cols = len(grid), len(grid[0])
+    start = next((r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "S")
+    goal = next((r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "G")
+
+    rng = np.random.default_rng(seed)
+    pos = start
+    last_obs = start
+    last_action = None
+    total_ret = 0.0
+
+    q_ql = bundle["q_ql_static"]
+    q_sa = bundle["q_sa_static"]
+
+    def _get_q(s):
+        if policy_mode == "Q-Learning":
+            return get_static_q_value(q_ql, s, 4)
+        elif policy_mode == "SARSA":
+            return get_static_q_value(q_sa, s, 4)
+        else:
+            return blend_q_vector(get_static_q_value(q_ql, s, 4),
+                                  get_static_q_value(q_sa, s, 4), w_ql)
+
+    history = [{
+        "step": 0, "car": pos, "peds": [], "action": "START", "action_idx": None,
+        "waited": False, "slipped": False, "dropped": False,
+        "reward": 0.0, "total_reward": 0.0, "q_vals": _get_q(pos), "outcome": "start"
+    }]
+
+    for step in range(1, max_steps + 1):
+        # Sensor observation with possible packet dropout
+        dropped = bool(rng.random() < dropout_rate)
+        if not dropped:
+            obs = pos
+            last_obs = pos
+        else:
+            if handler == "forward_fill":
+                obs = last_obs
+            elif handler == "dead_reckoning" and last_action is not None:
+                dr, dc = DELTAS[last_action]
+                nr, nc = last_obs[0] + dr, last_obs[1] + dc
+                if 0 <= nr < rows and 0 <= nc < cols and grid[nr][nc] != "#":
+                    obs = (nr, nc)
+                else:
+                    obs = last_obs
+                last_obs = obs
+            else:
+                obs = None
+
+        if obs is None:
+            q_vals = np.zeros(4)
+            a = int(rng.integers(4))
+        else:
+            q_vals = _get_q(obs)
+            a = int(rng.choice(np.flatnonzero(np.isclose(q_vals, np.max(q_vals)))))
+
+        # Execution with steering slip
+        exec_a = a
+        slipped = bool(rng.random() < slip_prob)
+        if slipped:
+            perp = [2, 3] if a in (0, 1) else [0, 1]
+            exec_a = int(rng.choice(perp))
+
+        dr, dc = DELTAS[exec_a]
+        nr, nc = pos[0] + dr, pos[1] + dc
+        last_action = exec_a
+
+        if nr < 0 or nr >= rows or nc < 0 or nc >= cols:
+            r, done, outcome = -0.5, False, "running"
+        elif grid[nr][nc] == "#":
+            pos = (nr, nc)
+            r, done, outcome = -10.0, True, "crash"
+        elif (nr, nc) == goal:
+            pos = (nr, nc)
+            r, done, outcome = 20.0, True, "success"
+        else:
+            pos = (nr, nc)
+            r, done, outcome = -0.1, False, "running"
+
+        if step == max_steps and not done:
+            done, outcome = True, "timeout"
+
+        total_ret += r
+        history.append({
+            "step": step, "car": pos, "peds": [], "action": ACTION_NAMES_4[a],
+            "action_idx": a, "waited": False, "slipped": slipped, "dropped": dropped,
+            "reward": r, "total_reward": total_ret, "q_vals": q_vals, "outcome": outcome
+        })
+        if done:
+            break
+
+    return grid, [], history
+
+
+def rollout_dynamic_episode(layout, bundle, agent_type="Double DQN",
+                            slip_prob=0.10, ped_pause_prob=0.20,
+                            prefer_yield=True, base_seed=2025, max_steps=65):
+    grid = [list(r) for r in layout]
+    rows, cols = len(grid), len(grid[0])
+    start = next((r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "S")
+    goal = next((r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "G")
+
+    # Discover 2 pedestrian patrol corridors matching Cell 12 logic
+    safe = {
+        (r, c) for r in range(rows) for c in range(cols)
+        if grid[r][c] == "."
+        and abs(r - start[0]) + abs(c - start[1]) >= 2
+        and abs(r - goal[0]) + abs(c - goal[1]) >= 1
+    }
+    cands = []
+    for r in range(rows):
+        run = []
+        for c in range(cols):
+            if (r, c) in safe:
+                run.append((r, c))
+            else:
+                if len(run) >= 3:
+                    cands.append(run)
+                run = []
+        if len(run) >= 3:
+            cands.append(run)
+    for c in range(cols):
+        run = []
+        for r in range(rows):
+            if (r, c) in safe:
+                run.append((r, c))
+            else:
+                if len(run) >= 3:
+                    cands.append(run)
+                run = []
+        if len(run) >= 3:
+            cands.append(run)
+
+    cands.sort(
+        key=lambda p: len(p) - 0.6 * (abs(np.mean([x[0] for x in p]) - rows / 2.0) +
+                                      abs(np.mean([x[1] for x in p]) - cols / 2.0)),
+        reverse=True,
+    )
+    ped_paths, used = [], set()
+    for cand in cands:
+        if not (set(cand) & used):
+            ped_paths.append(cand[:5])
+            used.update(cand[:5])
+        if len(ped_paths) == 2:
+            break
+
+    trials = 35 if (prefer_yield and agent_type == "Double DQN") else 1
+    best_hist = None
+    best_score = -1e9
+
+    for t in range(trials):
+        rng = np.random.default_rng(base_seed + t)
+        car = start
+        p_idx = [int(rng.integers(len(p))) for p in ped_paths]
+        p_dir = [int(rng.choice([-1, 1])) for _ in ped_paths]
+
+        def _ped_pos():
+            return [ped_paths[i][p_idx[i]] for i in range(len(ped_paths))]
+
+        def _ped_deltas():
+            out = []
+            for i, p in enumerate(ped_paths):
+                idx, d = p_idx[i], p_dir[i]
+                nxt = idx + d
+                if nxt < 0 or nxt >= len(p):
+                    d = -d
+                    nxt = idx + d
+                out.append((p[nxt][0] - p[idx][0], p[nxt][1] - p[idx][1]))
+            return out
+
+        def _features(c_pos, peds, p_dels):
+            r, c = c_pos
+            gr, gc = goal
+            dists = [abs(pr - r) + abs(pc - c) for (pr, pc) in peds]
+            ni = int(np.argmin(dists))
+            pr, pc = peds[ni]
+            pdr, pdc = p_dels[ni]
+            min_d = dists[ni]
+            pset = set(peds)
+            blk = []
+            for a in range(4):
+                dr, dc = DELTAS[a]
+                nr, nc = r + dr, c + dc
+                blk.append(1.0 if (nr < 0 or nr >= rows or nc < 0 or nc >= cols or grid[nr][nc] == "#" or (nr, nc) in pset) else 0.0)
+            return np.array([
+                r / max(rows - 1, 1), c / max(cols - 1, 1),
+                (gr - r) / float(rows), (gc - c) / float(cols),
+                (pr - r) / float(rows), (pc - c) / float(cols),
+                min_d / float(rows + cols), 1.0 if min_d <= 2 else 0.0,
+                float(pdr), float(pdc), blk[0], blk[1], blk[2], blk[3]
+            ], dtype=np.float32)
+
+        def _q_for_state(c_pos, peds, p_dels):
+            if agent_type == "Double DQN":
+                return predict_dqn_q(_features(c_pos, peds, p_dels), bundle)
+            ts = (c_pos[0], c_pos[1], peds[0][0], peds[0][1], peds[1][0], peds[1][1])
+            return bundle["q_tab_dynamic"].get(ts, np.zeros(5))
+
+        init_peds = _ped_pos()
+        hist = [{
+            "step": 0, "car": car, "peds": init_peds, "action": "START", "action_idx": None,
+            "waited": False, "slipped": False, "dropped": False,
+            "reward": 0.0, "total_reward": 0.0,
+            "q_vals": _q_for_state(car, init_peds, _ped_deltas()), "outcome": "start"
+        }]
+        total_ret, yields = 0.0, 0
+
+        for step in range(1, max_steps + 1):
+            cur_peds = _ped_pos()
+            q_vals = _q_for_state(car, cur_peds, _ped_deltas())
+            a = int(rng.choice(np.flatnonzero(np.isclose(q_vals, np.max(q_vals)))))
+
+            old_car = car
+            old_dist = abs(car[0] - goal[0]) + abs(car[1] - goal[1])
+            exec_a = a
+            slipped = bool(exec_a < 4 and rng.random() < slip_prob)
+            if slipped:
+                perp = [2, 3] if exec_a in (0, 1) else [0, 1]
+                exec_a = int(rng.choice(perp))
+
+            dr, dc = DELTAS[exec_a]
+            nr, nc = old_car[0] + dr, old_car[1] + dc
+            wall_bump = False
+            if nr < 0 or nr >= rows or nc < 0 or nc >= cols:
+                nr, nc = old_car
+                wall_bump = True
+            elif grid[nr][nc] == "#":
+                car = (nr, nc)
+                total_ret += -10.0
+                hist.append({
+                    "step": step, "car": car, "peds": cur_peds, "action": ACTION_NAMES_5[a],
+                    "action_idx": a, "waited": False, "slipped": slipped, "dropped": False,
+                    "reward": -10.0, "total_reward": total_ret, "q_vals": q_vals, "outcome": "car_crash"
+                })
+                break
+
+            car = (nr, nc)
+            for i, p in enumerate(ped_paths):
+                if rng.random() < ped_pause_prob:
+                    continue
+                nxt = p_idx[i] + p_dir[i]
+                if nxt < 0 or nxt >= len(p):
+                    p_dir[i] = -p_dir[i]
+                    nxt = p_idx[i] + p_dir[i]
+                p_idx[i] = nxt
+            new_peds = _ped_pos()
+
+            ped_hit = any(
+                car == new_peds[i] or (cur_peds[i] == car and new_peds[i] == old_car)
+                for i in range(len(new_peds))
+            )
+            waited = bool(exec_a == 4)
+            if waited:
+                yields += 1
+
+            if ped_hit:
+                r, done, outcome = -15.0, True, "ped_crash"
+            elif car == goal:
+                r, done, outcome = 20.0, True, "success"
+            else:
+                new_dist = abs(car[0] - goal[0]) + abs(car[1] - goal[1])
+                r = -0.12 + 0.25 * (old_dist - new_dist) - (0.35 if wall_bump else 0.0)
+                done = (step == max_steps)
+                outcome = "timeout" if done else "running"
+
+            total_ret += r
+            hist.append({
+                "step": step, "car": car, "peds": new_peds, "action": ACTION_NAMES_5[a],
+                "action_idx": a, "waited": waited, "slipped": slipped, "dropped": False,
+                "reward": float(r), "total_reward": float(total_ret), "q_vals": q_vals, "outcome": outcome
+            })
+            if done:
+                break
+
+        score = (100.0 if hist[-1]["outcome"] == "success" else 0.0) + 15.0 * min(yields, 3) + total_ret
+        if score > best_score:
+            best_score = score
+            best_hist = hist
+        if prefer_yield and hist[-1]["outcome"] == "success" and yields >= 1:
+            break
+
+    return grid, ped_paths, best_hist
+
+
+# ------------------------------------------------------------------------------
+# 3. Render Frame (Left: 8x8 Grid | Right: Live Q-Values)
+# ------------------------------------------------------------------------------
+def render_step_figure(grid, ped_paths, history, frame_idx, title_label):
+    rows, cols = len(grid), len(grid[0])
+    h = history[frame_idx]
+    action_labels = ACTION_NAMES_5 if len(h["q_vals"]) == 5 else ACTION_NAMES_4
+
+    base_img = np.ones((rows, cols, 3))
+    for r in range(rows):
+        for c in range(cols):
+            ch = grid[r][c]
+            base_img[r, c] = (
+                [0.20, 0.25, 0.33] if ch == "#" else
+                [0.85, 0.93, 1.00] if ch == "S" else
+                [0.78, 0.96, 0.85] if ch == "G" else [0.97, 0.98, 0.99]
+            )
+    for p_path in ped_paths:
+        for (pr, pc) in p_path:
+            base_img[pr, pc] = [1.00, 0.93, 0.84]
+
+    fig, (ax_g, ax_q) = plt.subplots(1, 2, figsize=(10.5, 4.7), gridspec_kw={"width_ratios": [1.25, 1.0]})
+    ax_g.imshow(base_img)
+
+    for r in range(rows):
+        for c in range(cols):
+            ch = grid[r][c]
+            if ch == "#":
+                ax_g.text(c, r, "CAR", color="#E2E8F0", ha="center", va="center", fontsize=6.5, fontweight="bold")
+            elif ch == "S":
+                ax_g.text(c, r, "START", color="#1D4ED8", ha="center", va="center", fontsize=6.8, fontweight="bold")
+            elif ch == "G":
+                ax_g.text(c, r, "BAY", color="#047857", ha="center", va="center", fontsize=7.5, fontweight="bold")
+
+    for p_path in ped_paths:
+        ax_g.plot([c for (_, c) in p_path], [r for (r, _) in p_path], color="#EA580C", linestyle="--", lw=1.5, alpha=0.65)
+
+    trail = [item["car"] for item in history[:frame_idx + 1]]
+    if len(trail) > 1:
+        ty, tx = zip(*trail)
+        ax_g.plot(tx, ty, color="#2563EB", lw=2.3, alpha=0.8)
+
+    wait_pts = [item["car"] for item in history[:frame_idx + 1] if item["waited"]]
+    if wait_pts:
+        wy, wx = zip(*wait_pts)
+        ax_g.scatter(wx, wy, color="#7C3AED", s=95, marker="s", edgecolors="white", lw=0.8, zorder=4)
+
+    for idx_p, (pr, pc) in enumerate(h["peds"]):
+        ax_g.scatter(pc, pr, s=330, c="#DC2626", edgecolors="white", lw=1.2, zorder=5)
+        ax_g.text(pc, pr, f"P{idx_p + 1}", color="white", ha="center", va="center", fontsize=8, fontweight="bold", zorder=6)
+
+    cr, cc = h["car"]
+    car_col = (
+        "#B91C1C" if "crash" in h["outcome"] else
+        "#059669" if h["outcome"] == "success" else
+        "#7C3AED" if h["waited"] else "#1D4ED8"
+    )
+    car_txt = "CRASH" if "crash" in h["outcome"] else "PARKED" if h["outcome"] == "success" else "YIELD" if h["waited"] else "AV"
+    ax_g.scatter(cc, cr, s=430, c=car_col, marker="s", edgecolors="white", lw=1.4, zorder=7)
+    ax_g.text(cc, cr, car_txt, color="white", ha="center", va="center", fontsize=6.8, fontweight="bold", zorder=8)
+
+    ax_g.set_xticks(np.arange(-0.5, cols, 1), minor=True)
+    ax_g.set_yticks(np.arange(-0.5, rows, 1), minor=True)
+    ax_g.grid(which="minor", color="#CBD5E1", lw=0.9)
+    ax_g.set_xticks(range(cols))
+    ax_g.set_yticks(range(rows))
+    ax_g.set_title(f"Step {h['step']} / {len(history) - 1}  |  Position: {h['car']}", fontweight="bold")
+
+    # Right panel: Q-value bars
+    q_vals = np.asarray(h["q_vals"], dtype=np.float64)
+    y_pos = np.arange(len(action_labels))
+    bar_cols = [
+        ("#7C3AED" if i == 4 else "#2563EB") if h["action_idx"] == i else "#CBD5E1"
+        for i in range(len(action_labels))
+    ]
+    bars = ax_q.barh(y_pos, q_vals, color=bar_cols, edgecolor="#475569", lw=0.7)
+    ax_q.axvline(0.0, color="#64748B", lw=1.0, linestyle="--")
+    ax_q.set_yticks(y_pos)
+    ax_q.set_yticklabels(action_labels, fontweight="bold")
+    ax_q.invert_yaxis()
+    pad = max(1.5, 0.25 * (np.max(np.abs(q_vals)) + 1.0))
+    ax_q.set_xlim(min(np.min(q_vals) - pad, -2.0), max(np.max(q_vals) + pad, 2.0))
+    ax_q.set_xlabel("Action Q-Value")
+    ax_q.grid(axis="x", alpha=0.25)
+    for b, val in zip(bars, q_vals):
+        ax_q.text(val + (0.12 if val >= 0 else -0.12), b.get_y() + b.get_height() / 2,
+                  f"{val:+.2f}", va="center", ha="left" if val >= 0 else "right", fontsize=8.5, fontweight="bold")
+    ax_q.set_title(f"Decision Q-Values ({h['action']})", fontweight="bold")
+
+    fig.suptitle(
+        f"{title_label}  |  Step Reward: {h['reward']:+.2f}  |  Total Return: {h['total_reward']:+.2f}  |  {h['outcome'].upper()}",
+        fontsize=11, fontweight="bold", y=0.98
+    )
+    plt.tight_layout(rect=[0, 0, 1, 0.93])
+    return fig
+
+
+# ------------------------------------------------------------------------------
+# 4. Main Streamlit UI
+# ------------------------------------------------------------------------------
+st.title("🚗 Autonomous Parking RL — Interactive Playback Prototype")
+
+bundle = load_bundle()
+if bundle is None:
+    st.error("`parking_demo_bundle.pkl` not found! Please run Cell 14 in your Jupyter Notebook first to export trained models.")
+    st.stop()
+
+with st.sidebar:
+    st.header("Simulation Settings")
+    scenario = st.radio(
+        "Environment Mode",
+        ["Dynamic Pedestrian Lot (2 Pedestrians)", "Static / Noisy Lot (Multi-Map)"]
+    )
+
+    if scenario.startswith("Dynamic"):
+        agent_choice = st.selectbox("Agent", ["Double DQN", "Tabular Q-Learning"])
+        slip_prob = st.slider("Steering Slip Prob", 0.0, 0.30, 0.10, 0.05)
+        ped_pause = st.slider("Pedestrian Pause Prob", 0.0, 0.50, 0.20, 0.05)
+        prefer_yield = st.checkbox("Auto-pick episode with WAIT/YIELD", value=True)
+    else:
+        map_name = st.selectbox("Parking Map Layout", list(bundle["maps"].keys()))
+        agent_choice = st.selectbox("Policy", ["Hybrid Ensemble", "Q-Learning", "SARSA"])
+        w_ql = st.slider("Hybrid Weight (w_QL)", 0.0, 1.0, 0.5, 0.1)
+        slip_prob = st.slider("Steering Slip Prob", 0.0, 0.30, 0.15, 0.05)
+        dropout_rate = st.slider("Sensor Dropout Rate", 0.0, 0.50, 0.20, 0.05)
+        handler = st.selectbox("Dropout Handler", ["dead_reckoning", "forward_fill", "random"])
+
+    seed = st.number_input("Simulation Seed", min_value=1, max_value=99999, value=2025, step=1)
+    play_speed = st.slider("Auto-Play Delay (sec/step)", 0.15, 1.50, 0.55, 0.05)
+
+    if st.button("🎲 Generate / Rollout New Episode", type="primary", use_container_width=True):
+        st.session_state["seed_bump"] = st.session_state.get("seed_bump", 0) + 1
+
+active_seed = int(seed) + st.session_state.get("seed_bump", 0)
+
+# Generate trajectory whenever settings change
+cfg_key = (
+    scenario, agent_choice, active_seed, slip_prob,
+    ped_pause if scenario.startswith("Dynamic") else (map_name, dropout_rate, handler, w_ql)
+)
+if st.session_state.get("cfg_key") != cfg_key:
+    if scenario.startswith("Dynamic"):
+        grid, ped_paths, history = rollout_dynamic_episode(
+            bundle["maps"]["Primary 8x8 Lot"], bundle, agent_type=agent_choice,
+            slip_prob=slip_prob, ped_pause_prob=ped_pause,
+            prefer_yield=prefer_yield, base_seed=active_seed
+        )
+    else:
+        grid, ped_paths, history = rollout_static_episode(
+            bundle["maps"][map_name], bundle, policy_mode=agent_choice,
+            w_ql=w_ql, slip_prob=slip_prob, dropout_rate=dropout_rate,
+            handler=handler, seed=active_seed
+        )
+    st.session_state["cfg_key"] = cfg_key
+    st.session_state["sim_data"] = (grid, ped_paths, history)
+    st.session_state["frame_idx"] = 0
+
+grid, ped_paths, history = st.session_state["sim_data"]
+max_frame = len(history) - 1
+
+# Top KPI summary bar
+final_step = history[-1]
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Final Outcome", final_step["outcome"].upper())
+c2.metric("Total Steps", f"{max_frame}")
+c3.metric("Cumulative Return", f"{final_step['total_reward']:+.2f}")
+c4.metric("Yield / Wait Count", f"{sum(1 for x in history if x['waited'])}")
+
+# Playback controls row
+col_play, col_prev, col_next, col_slider = st.columns([1.2, 0.8, 0.8, 4.2])
+play_clicked = col_play.button("▶ Auto Play", use_container_width=True)
+if col_prev.button("⏮ Prev", use_container_width=True):
+    st.session_state["frame_idx"] = max(0, st.session_state["frame_idx"] - 1)
+if col_next.button("⏭ Next", use_container_width=True):
+    st.session_state["frame_idx"] = min(max_frame, st.session_state["frame_idx"] + 1)
+
+st.session_state["frame_idx"] = col_slider.slider(
+    "Step Scrubber (Drag to inspect any step)", 0, max_frame, st.session_state["frame_idx"]
+)
+
+plot_slot = st.empty()
+
+if play_clicked:
+    for idx in range(st.session_state["frame_idx"], max_frame + 1):
+        st.session_state["frame_idx"] = idx
+        fig = render_step_figure(grid, ped_paths, history, idx, agent_choice)
+        plot_slot.pyplot(fig, clear_figure=True)
+        plt.close(fig)
+        time.sleep(play_speed)
+else:
+    fig = render_step_figure(grid, ped_paths, history, st.session_state["frame_idx"], agent_choice)
+    plot_slot.pyplot(fig, clear_figure=True)
+    plt.close(fig)
+
+with st.expander("📋 View Full Step-by-Step Trajectory Log"):
+    df_log = pd.DataFrame([
+        {
+            "Step": x["step"], "Car Pos": str(x["car"]), "Pedestrians": str(x["peds"]),
+            "Action": x["action"], "Slipped": x["slipped"], "Sensor Drop": x["dropped"],
+            "Reward": round(x["reward"], 2), "Total Return": round(x["total_reward"], 2),
+            "Status": x["outcome"]
+        }
+        for x in history
+    ])
+    st.dataframe(df_log, use_container_width=True, hide_index=True)
