@@ -162,7 +162,7 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
     return grid, [], history
 
 
-def rollout_dynamic_episode(layout, bundle, agent_type="Double DQN",
+def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
                             slip_prob=0.10, ped_pause_prob=0.20,
                             prefer_yield=True, base_seed=2025, max_steps=65):
     grid = [list(r) for r in layout]
@@ -241,7 +241,7 @@ def rollout_dynamic_episode(layout, bundle, agent_type="Double DQN",
         else:
             ped_paths.append([goal])
 
-    trials = 35 if (prefer_yield and agent_type == "Double DQN") else 1
+    trials = 35 if prefer_yield else 1
     best_hist = None
     best_score = -1e9
 
@@ -294,6 +294,8 @@ def rollout_dynamic_episode(layout, bundle, agent_type="Double DQN",
             if agent_type == "Double DQN":
                 return predict_dqn_q(_features(c_pos, peds, p_dels), bundle)
             ts = (c_pos[0], c_pos[1], peds[0][0], peds[0][1], peds[1][0], peds[1][1])
+            if "dynamic_tab_models" in bundle and map_name in bundle["dynamic_tab_models"]:
+                return bundle["dynamic_tab_models"][map_name].get(ts, np.zeros(5))
             return bundle["q_tab_dynamic"].get(ts, np.zeros(5))
 
         init_peds = _ped_pos()
@@ -516,17 +518,11 @@ cfg_key = (
 )
 if st.session_state.get("cfg_key") != cfg_key:
     if scenario.startswith("Dynamic"):
-        grid, ped_paths, history = rollout_dynamic_episode(
-            bundle["maps"][map_name], bundle, agent_type=agent_choice,
-            slip_prob=slip_prob, ped_pause_prob=ped_pause,
-            prefer_yield=prefer_yield, base_seed=active_seed
-        )
-    else:
-        grid, ped_paths, history = rollout_static_episode(
-            map_name, bundle["maps"][map_name], bundle, policy_mode=agent_choice,
-            w_ql=w_ql, slip_prob=slip_prob, dropout_rate=dropout_rate,
-            handler=handler, seed=active_seed
-        )
+    grid, ped_paths, history = rollout_dynamic_episode(
+        map_name, bundle["maps"][map_name], bundle, agent_type=agent_choice,
+        slip_prob=slip_prob, ped_pause_prob=ped_pause,
+        prefer_yield=prefer_yield, base_seed=active_seed
+    )
     st.session_state["cfg_key"] = cfg_key
     st.session_state["sim_data"] = (grid, ped_paths, history)
     st.session_state["frame_idx"] = 0
