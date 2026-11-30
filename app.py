@@ -1,5 +1,5 @@
 # ==============================================================================
-# app.py — Autonomous Parking RL Interactive Prototype (With Live Policy Map)
+# app.py — Autonomous Parking RL Prototype (Wide-Roam Pedestrians + Live Policy)
 # ==============================================================================
 import os
 import pickle
@@ -17,6 +17,7 @@ ACTION_NAMES_5 = ["UP", "DOWN", "LEFT", "RIGHT", "WAIT"]
 ACTION_ARROWS_4 = ["↑", "↓", "←", "→"]
 ACTION_ARROWS_5 = ["↑", "↓", "←", "→", "W"]
 DELTAS = {0: (-1, 0), 1: (1, 0), 2: (0, -1), 3: (0, 1), 4: (0, 0)}
+DIRS_4 = [(-1, 0), (1, 0), (0, -1), (0, 1)]
 
 
 @st.cache_resource
@@ -61,7 +62,7 @@ def get_shortest_path_cells(grid, start, goal):
         cur = q.popleft()
         if cur == goal:
             break
-        for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+        for dr, dc in DIRS_4:
             nr, nc = cur[0] + dr, cur[1] + dc
             if 0 <= nr < rows and 0 <= nc < cols and grid[nr][nc] != "#" and (nr, nc) not in parent:
                 parent[(nr, nc)] = cur
@@ -73,20 +74,6 @@ def get_shortest_path_cells(grid, start, goal):
             path.add(node)
             node = parent[node]
     return path
-
-
-def best_subwindow(cand, target_cells, max_len=5):
-    if len(cand) <= max_len:
-        return cand
-    best_sub = cand[:max_len]
-    best_hits = len(set(best_sub) & target_cells)
-    for i in range(1, len(cand) - max_len + 1):
-        sub = cand[i:i + max_len]
-        hits = len(set(sub) & target_cells)
-        if hits > best_hits:
-            best_hits = hits
-            best_sub = sub
-    return best_sub
 
 
 def build_dynamic_features(grid, goal, c_pos, peds, p_dels):
@@ -118,7 +105,6 @@ def build_dynamic_features(grid, goal, c_pos, peds, p_dels):
 
 def compute_policy_grid(grid, map_name, bundle, scenario, agent_choice,
                         w_ql=0.5, cur_peds=None, cur_ped_deltas=None):
-    """Returns {(r, c): (arrow_symbol, is_known, max_q)} for every drivable cell."""
     rows, cols = len(grid), len(grid[0])
     goal = next((r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "G")
     policy_map = {}
@@ -177,6 +163,168 @@ def compute_policy_grid(grid, map_name, bundle, scenario, agent_choice,
     return policy_map
 
 
+def build_winding_patrol_paths(safe, opt_cells, max_len=11):
+    """Build two long multi-turn patrol paths (8-11 cells) spanning optimal path & aisles."""
+    if not safe:
+        return [], []
+    anchors = sorted(
+        safe,
+        key=lambda x: (x in opt_cells, sum((x[0] + dr, x[1] + dc) in safe for dr, dc in DIRS_4)),
+        reverse=True,
+    )
+    paths, used = [], set()
+
+    for _ in range(2):
+        # Pick an unused anchor, preferably near the optimal path
+        start_candidates = [a for a in anchors if a not in used]
+        if not start_candidates:
+            start_candidates = anchors
+        cur = start_candidates[0]
+        path = [cur]
+        local_used = {cur}
+        prev_dir = None
+
+        for _step in range(max_len - 1):
+            nbrs = []
+            for dr, dc in DIRS_4:
+                nxt = (cur[0] + dr, cur[1] + dc)
+                if nxt in safe and nxt not in local_used:
+                    score = 0.0
+                    if nxt not in used:
+                        score += 3.0
+                    if nxt in opt_cells:
+                        score += 2.2
+                    if prev_dir is not None and (dr, dc) == prev_dir:
+                        score += 0.8  # smooth corridors with turns when needed
+                    nbrs.append((score, (dr, dc), nxt))
+            if not nbrs:
+                break
+            nbrs.sort(key=lambda t: t[0], reverse=True)
+            _, prev_dir, cur = nbrs[0]
+            path.append(cur)
+            local_used.add(cur)
+
+        paths.append(path)
+        used.update(path)
+
+    return paths, [set(p) for p in paths]
+
+
+def build_standard_1d_paths(rows, cols, safe, goal):
+    cands = []
+    for r in range(rows):
+        run = []
+        for c in range(cols):
+            if (r, c) in safe:
+                run.append((r, c))
+            else:
+                if len(run) >= 3:
+                    cands.append(run)
+                run = []
+        if len(run) >= 3:
+            cands.append(run)
+    for c in range(cols):
+        run = []
+        for r in range(rows):
+            if (r, c) in safe:
+                run.append((r, c))
+            else:
+                if len(run) >= 3:
+                    cands.append(run)
+                run = []
+        if len(run) >= 3:
+            cands.append(run)
+
+    cands.sort(
+        key=lambda p: len(p) - 0.6 * (abs(np.mean([x[0] for x in p]) - rows / 2.0) +
+                                      abs(np.mean([x[1] for x in p]) - cols / 2.0)),
+        reverse=True,
+    )
+    ped_paths, used = [], set()
+    for cand in cands:
+        if not (set(cand) & used):
+            ped_paths.append(cand[:5])
+            used.update(cand[:5])
+        if len(ped_paths) == 2:
+            break
+
+    if len(ped_paths) < 2:
+        for r in range(rows):
+            for c in range(cols - 1):
+                if (r, c) in safe and (r, c + 1) in safe and not ({(r, c), (r, c + 1)} & used):
+                    ped_paths.append([(r, c), (r, c + 1)])
+                    used.update({(r, c), (r, c + 1)})
+                    if len(ped_paths) == 2:
+                        break
+            if len(ped_paths) == 2:
+                break
+
+    while len(ped_paths) < 2:
+        rem = sorted(safe - used)
+        if rem:
+            ped_paths.append([rem[0]])
+            used.add(rem[0])
+        elif safe:
+            ped_paths.append([sorted(safe)[0]])
+        else:
+            ped_paths.append([goal])
+
+    return ped_paths, [set(p) for p in ped_paths]
+
+
+def build_wide_2d_zones(rows, cols, safe, opt_cells):
+    """Create two broad overlapping 2D patrol zones covering the drivable parking lot."""
+    if not safe:
+        return [set(), set()]
+    # Sort cells along diagonal (r + c) so P1 focuses on upper/left 75% and P2 on lower/right 75%
+    ordered = sorted(safe, key=lambda x: (x[0] + x[1], x[0], x[1]))
+    n = len(ordered)
+    cut1 = max(2, int(np.ceil(0.75 * n)))
+    cut2 = min(n - 2, int(np.floor(0.25 * n)))
+    z1 = set(ordered[:cut1]) | (opt_cells & safe)
+    z2 = set(ordered[cut2:]) | (opt_cells & safe)
+    return [z1 if z1 else set(safe), z2 if z2 else set(safe)]
+
+
+def pick_2d_heading(pos, cur_heading, zone, opt_cells, car_pos, threat_bias, rng):
+    """Choose next 2D step direction with smooth momentum + optional cross-path threat bias."""
+    valid = []
+    for dr, dc in DIRS_4:
+        nxt = (pos[0] + dr, pos[1] + dc)
+        if nxt in zone:
+            valid.append((dr, dc, nxt))
+    if not valid:
+        return (0, 0)
+
+    weights = []
+    car_dist_now = abs(pos[0] - car_pos[0]) + abs(pos[1] - car_pos[1])
+    rev = (-cur_heading[0], -cur_heading[1])
+
+    for dr, dc, nxt in valid:
+        w = 1.0
+        # Smooth forward momentum; discourage immediate U-turn unless dead end
+        if (dr, dc) == cur_heading:
+            w += 1.8
+        elif (dr, dc) == rev and len(valid) > 1:
+            w *= 0.25
+
+        # Cross-path & pressure bias so pedestrians genuinely challenge the car's policy
+        if threat_bias > 0.0:
+            if nxt in opt_cells:
+                w += 1.6 * threat_bias
+            nxt_car_dist = abs(nxt[0] - car_pos[0]) + abs(nxt[1] - car_pos[1])
+            # Gently steer toward the car's general area when mid-range (2..5 cells away)
+            if 2 <= car_dist_now <= 5 and nxt_car_dist < car_dist_now and nxt_car_dist >= 1:
+                w += 2.4 * threat_bias
+
+        weights.append(max(w, 0.05))
+
+    probs = np.array(weights, dtype=np.float64)
+    probs /= probs.sum()
+    idx = int(rng.choice(len(valid), p=probs))
+    return (valid[idx][0], valid[idx][1])
+
+
 def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensemble",
                            w_ql=0.5, slip_prob=0.15, dropout_rate=0.20,
                            handler="dead_reckoning", seed=42, max_steps=80):
@@ -210,7 +358,7 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
 
     history = [{
         "step": 0, "car": pos, "peds": [], "ped_deltas": [], "action": "START", "action_idx": None,
-        "waited": False, "slipped": False, "dropped": False,
+        "waited": False, "slipped": False, "dropped": False, "close_call": False,
         "reward": 0.0, "total_reward": 0.0, "q_vals": _get_q(pos), "outcome": "start"
     }]
 
@@ -271,111 +419,50 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
             r, done, outcome = -0.1, False, "running"
 
         visit_counts[pos] = visit_counts.get(pos, 0) + 1
-
         if step == max_steps and not done:
             done, outcome = True, "timeout"
 
         total_ret += r
         history.append({
             "step": step, "car": pos, "peds": [], "ped_deltas": [], "action": ACTION_NAMES_4[a],
-            "action_idx": a, "waited": False, "slipped": slipped, "dropped": dropped,
+            "action_idx": a, "waited": False, "slipped": slipped, "dropped": dropped, "close_call": False,
             "reward": r, "total_reward": total_ret, "q_vals": q_vals, "outcome": outcome
         })
         if done:
             break
 
-    return grid, [], history
+    return grid, [], [], history
 
 
 def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
-                            slip_prob=0.10, ped_pause_prob=0.20,
-                            prefer_yield=True, threat_mode=False,
-                            base_seed=2025, max_steps=65):
+                            ped_mode="Wide 2D Free-Roam", threat_bias=0.45,
+                            slip_prob=0.10, ped_pause_prob=0.15,
+                            prefer_yield=True, base_seed=2025, max_steps=65):
     grid = [list(r) for r in layout]
     rows, cols = len(grid), len(grid[0])
     start = next((r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "S")
     goal = next((r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "G")
 
-    safe = {
+    opt_cells = get_shortest_path_cells(grid, start, goal)
+    # Allow pedestrians on any drivable "." cell (excluding start/goal); spawn at dist >= 2 from start
+    all_drivable = {
         (r, c) for r in range(rows) for c in range(cols)
         if grid[r][c] == "."
-        and abs(r - start[0]) + abs(c - start[1]) >= 2
-        and abs(r - goal[0]) + abs(c - goal[1]) >= 1
     }
-    cands = []
-    for r in range(rows):
-        run = []
-        for c in range(cols):
-            if (r, c) in safe:
-                run.append((r, c))
-            else:
-                if len(run) >= 3:
-                    cands.append(run)
-                run = []
-        if len(run) >= 3:
-            cands.append(run)
-    for c in range(cols):
-        run = []
-        for r in range(rows):
-            if (r, c) in safe:
-                run.append((r, c))
-            else:
-                if len(run) >= 3:
-                    cands.append(run)
-                run = []
-        if len(run) >= 3:
-            cands.append(run)
+    safe_spawn = {
+        (r, c) for (r, c) in all_drivable
+        if abs(r - start[0]) + abs(c - start[1]) >= 2
+    }
+    safe = safe_spawn if len(safe_spawn) >= 2 else all_drivable
 
-    opt_cells = get_shortest_path_cells(grid, start, goal)
-    if threat_mode:
-        cands.sort(
-            key=lambda p: (len(set(p) & opt_cells), len(p)),
-            reverse=True,
-        )
+    is_free_roam = ped_mode.startswith("Wide 2D")
+    if is_free_roam:
+        ped_paths = []
+        ped_zones = build_wide_2d_zones(rows, cols, all_drivable, opt_cells)
+    elif ped_mode.startswith("Extended"):
+        ped_paths, ped_zones = build_winding_patrol_paths(safe, opt_cells, max_len=11)
     else:
-        cands.sort(
-            key=lambda p: len(p) - 0.6 * (abs(np.mean([x[0] for x in p]) - rows / 2.0) +
-                                          abs(np.mean([x[1] for x in p]) - cols / 2.0)),
-            reverse=True,
-        )
-
-    ped_paths, used = [], set()
-    for cand in cands:
-        seg = best_subwindow(cand, opt_cells, 5) if threat_mode else cand[:5]
-        if not (set(seg) & used):
-            ped_paths.append(seg)
-            used.update(seg)
-        if len(ped_paths) == 2:
-            break
-
-    if len(ped_paths) < 2:
-        short_cands = []
-        for r in range(rows):
-            for c in range(cols - 1):
-                if (r, c) in safe and (r, c + 1) in safe:
-                    short_cands.append([(r, c), (r, c + 1)])
-        for r in range(rows - 1):
-            for c in range(cols):
-                if (r, c) in safe and (r + 1, c) in safe:
-                    short_cands.append([(r, c), (r + 1, c)])
-        if threat_mode:
-            short_cands.sort(key=lambda p: len(set(p) & opt_cells), reverse=True)
-        for cand in short_cands:
-            if not (set(cand) & used):
-                ped_paths.append(cand)
-                used.update(cand)
-            if len(ped_paths) == 2:
-                break
-
-    while len(ped_paths) < 2:
-        rem = sorted(safe - used)
-        if rem:
-            ped_paths.append([rem[0]])
-            used.add(rem[0])
-        elif safe:
-            ped_paths.append([sorted(safe)[0]])
-        else:
-            ped_paths.append([goal])
+        ped_paths, ped_zones = build_standard_1d_paths(rows, cols, safe, goal)
 
     trials = 35 if prefer_yield else 1
     best_hist = None
@@ -384,13 +471,33 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
     for t in range(trials):
         rng = np.random.default_rng(base_seed + t)
         car = start
-        p_idx = [int(rng.integers(len(p))) for p in ped_paths]
-        p_dir = [int(rng.choice([-1, 1])) for _ in ped_paths]
+
+        if is_free_roam:
+            p_pos = []
+            for i in range(2):
+                spawn_pool = sorted((ped_zones[i] & safe) - set(p_pos))
+                if not spawn_pool:
+                    spawn_pool = sorted(ped_zones[i]) if ped_zones[i] else [goal]
+                # Prefer spawning somewhat near the optimal path so encounters happen naturally
+                near_opt = [x for x in spawn_pool if any(abs(x[0] - o[0]) + abs(x[1] - o[1]) <= 2 for o in opt_cells)]
+                pool = near_opt if (near_opt and threat_bias >= 0.2) else spawn_pool
+                p_pos.append(pool[int(rng.integers(len(pool)))])
+            p_heading = [
+                pick_2d_heading(p_pos[i], (0, 0), ped_zones[i], opt_cells, car, threat_bias, rng)
+                for i in range(2)
+            ]
+        else:
+            p_idx = [int(rng.integers(len(p))) for p in ped_paths]
+            p_dir = [int(rng.choice([-1, 1])) for _ in ped_paths]
 
         def _ped_pos():
+            if is_free_roam:
+                return list(p_pos)
             return [ped_paths[i][p_idx[i]] for i in range(len(ped_paths))]
 
         def _ped_deltas():
+            if is_free_roam:
+                return list(p_heading)
             out = []
             for i, p in enumerate(ped_paths):
                 if len(p) <= 1:
@@ -417,11 +524,11 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
         hist = [{
             "step": 0, "car": car, "peds": init_peds, "ped_deltas": init_dels,
             "action": "START", "action_idx": None,
-            "waited": False, "slipped": False, "dropped": False,
+            "waited": False, "slipped": False, "dropped": False, "close_call": False,
             "reward": 0.0, "total_reward": 0.0,
             "q_vals": _q_for_state(car, init_peds, init_dels), "outcome": "start"
         }]
-        total_ret, yields = 0.0, 0
+        total_ret, yields, close_calls = 0.0, 0, 0
 
         for step in range(1, max_steps + 1):
             cur_peds = _ped_pos()
@@ -449,22 +556,41 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
                 hist.append({
                     "step": step, "car": car, "peds": cur_peds, "ped_deltas": cur_dels,
                     "action": ACTION_NAMES_5[a], "action_idx": a,
-                    "waited": False, "slipped": slipped, "dropped": False,
+                    "waited": False, "slipped": slipped, "dropped": False, "close_call": False,
                     "reward": -10.0, "total_reward": total_ret, "q_vals": q_vals, "outcome": "car_crash"
                 })
                 break
 
             car = (nr, nc)
-            for i, p in enumerate(ped_paths):
-                if len(p) <= 1 or rng.random() < ped_pause_prob:
-                    continue
-                nxt = p_idx[i] + p_dir[i]
-                if nxt < 0 or nxt >= len(p):
-                    p_dir[i] = -p_dir[i]
+
+            # Advance pedestrians
+            if is_free_roam:
+                for i in range(2):
+                    if rng.random() >= ped_pause_prob:
+                        hdr, hdc = p_heading[i]
+                        cand = (p_pos[i][0] + hdr, p_pos[i][1] + hdc)
+                        if cand in ped_zones[i]:
+                            p_pos[i] = cand
+                    p_heading[i] = pick_2d_heading(
+                        p_pos[i], p_heading[i], ped_zones[i], opt_cells, car, threat_bias, rng
+                    )
+            else:
+                for i, p in enumerate(ped_paths):
+                    if len(p) <= 1 or rng.random() < ped_pause_prob:
+                        continue
                     nxt = p_idx[i] + p_dir[i]
-                p_idx[i] = nxt
+                    if nxt < 0 or nxt >= len(p):
+                        p_dir[i] = -p_dir[i]
+                        nxt = p_idx[i] + p_dir[i]
+                    p_idx[i] = nxt
+
             new_peds = _ped_pos()
             new_dels = _ped_deltas()
+
+            min_ped_dist = min(abs(car[0] - pr) + abs(car[1] - pc) for (pr, pc) in new_peds)
+            close_call = bool(min_ped_dist <= 2)
+            if close_call:
+                close_calls += 1
 
             ped_hit = any(
                 car == new_peds[i] or (cur_peds[i] == car and new_peds[i] == old_car)
@@ -488,23 +614,28 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
             hist.append({
                 "step": step, "car": car, "peds": new_peds, "ped_deltas": new_dels,
                 "action": ACTION_NAMES_5[a], "action_idx": a,
-                "waited": waited, "slipped": slipped, "dropped": False,
+                "waited": waited, "slipped": slipped, "dropped": False, "close_call": close_call,
                 "reward": float(r), "total_reward": float(total_ret), "q_vals": q_vals, "outcome": outcome
             })
             if done:
                 break
 
-        score = (100.0 if hist[-1]["outcome"] == "success" else 0.0) + 15.0 * min(yields, 3) + total_ret
+        score = (
+            (100.0 if hist[-1]["outcome"] == "success" else 0.0)
+            + 12.0 * min(yields, 3)
+            + 5.0 * min(close_calls, 5)
+            + total_ret
+        )
         if score > best_score:
             best_score = score
             best_hist = hist
-        if prefer_yield and hist[-1]["outcome"] == "success" and yields >= 1:
+        if prefer_yield and hist[-1]["outcome"] == "success" and yields >= 1 and close_calls >= 2:
             break
 
-    return grid, ped_paths, best_hist
+    return grid, ped_paths, ped_zones, best_hist
 
 
-def render_step_figure(grid, ped_paths, history, frame_idx, title_label, policy_map=None):
+def render_step_figure(grid, ped_paths, ped_zones, history, frame_idx, title_label, policy_map=None):
     rows, cols = len(grid), len(grid[0])
     h = history[frame_idx]
     action_labels = ACTION_NAMES_5 if len(h["q_vals"]) == 5 else ACTION_NAMES_4
@@ -518,9 +649,17 @@ def render_step_figure(grid, ped_paths, history, frame_idx, title_label, policy_
                 [0.85, 0.93, 1.00] if ch == "S" else
                 [0.78, 0.96, 0.85] if ch == "G" else [0.97, 0.98, 0.99]
             )
-    for p_path in ped_paths:
-        for (pr, pc) in p_path:
-            base_img[pr, pc] = [1.00, 0.93, 0.84]
+
+    # Shade pedestrian patrol zones (2D wide zones or 1D/winding paths)
+    if ped_paths:
+        for p_path in ped_paths:
+            for (pr, pc) in p_path:
+                base_img[pr, pc] = [1.00, 0.93, 0.84]
+    elif ped_zones:
+        all_zone_cells = set().union(*ped_zones)
+        for (pr, pc) in all_zone_cells:
+            if grid[pr][pc] == ".":
+                base_img[pr, pc] = [1.00, 0.95, 0.89]
 
     fig, (ax_g, ax_q) = plt.subplots(1, 2, figsize=(10.8, 4.9), gridspec_kw={"width_ratios": [1.28, 1.0]})
     ax_g.imshow(base_img)
@@ -536,7 +675,7 @@ def render_step_figure(grid, ped_paths, history, frame_idx, title_label, policy_
             elif ch == "G":
                 ax_g.text(c, r, "BAY", color="#047857", ha="center", va="center", fontsize=7.5, fontweight="bold")
 
-    # Overlay full-grid policy arrows
+    # Full-grid learned policy overlay
     if policy_map:
         occupied = {h["car"]} | set(h["peds"])
         font_sz = 12 if max(rows, cols) <= 8 else 9.5
@@ -554,20 +693,38 @@ def render_step_figure(grid, ped_paths, history, frame_idx, title_label, policy_
                 ax_g.text(c, y_pos_txt, sym, color="#0F172A", ha="center", va="center",
                           fontsize=font_sz, fontweight="bold", alpha=0.68, zorder=3)
 
+    # Fixed/winding patrol route lines (only when not in 2D free-roam)
     for p_path in ped_paths:
         ax_g.plot([c for (_, c) in p_path], [r for (r, _) in p_path], color="#EA580C", linestyle="--", lw=1.5, alpha=0.65)
 
+    # Car trail
     trail = [item["car"] for item in history[:frame_idx + 1]]
     if len(trail) > 1:
         ty, tx = zip(*trail)
         ax_g.plot(tx, ty, color="#2563EB", lw=2.3, alpha=0.8)
+
+    # Pedestrian trails (subtle orange trace in 2D free-roam so you can see how wide they walked)
+    if not ped_paths and h["peds"]:
+        for idx_p in range(len(h["peds"])):
+            ptrail = [item["peds"][idx_p] for item in history[:frame_idx + 1] if len(item["peds"]) > idx_p]
+            if len(ptrail) > 1:
+                py, px = zip(*ptrail)
+                ax_g.plot(px, py, color="#EA580C", lw=1.6, linestyle=":", alpha=0.65, zorder=3)
 
     wait_pts = [item["car"] for item in history[:frame_idx + 1] if item["waited"]]
     if wait_pts:
         wy, wx = zip(*wait_pts)
         ax_g.scatter(wx, wy, color="#7C3AED", s=95, marker="s", edgecolors="white", lw=0.8, zorder=4)
 
+    # Draw pedestrians + intended heading arrows
+    ped_dels = h.get("ped_deltas", [(0, 0)] * len(h["peds"]))
     for idx_p, (pr, pc) in enumerate(h["peds"]):
+        pdr, pdc = ped_dels[idx_p] if idx_p < len(ped_dels) else (0, 0)
+        if pdr != 0 or pdc != 0:
+            ax_g.annotate(
+                "", xy=(pc + 0.52 * pdc, pr + 0.52 * pdr), xytext=(pc, pr),
+                arrowprops=dict(arrowstyle="->", color="#991B1B", lw=2.0), zorder=4
+            )
         ax_g.scatter(pc, pr, s=330, c="#DC2626", edgecolors="white", lw=1.2, zorder=5)
         ax_g.text(pc, pr, f"P{idx_p + 1}", color="white", ha="center", va="center", fontsize=8, fontweight="bold", zorder=6)
 
@@ -635,14 +792,21 @@ with st.sidebar:
 
     if scenario.startswith("Dynamic"):
         agent_choice = st.selectbox("Agent", ["Double DQN", "Tabular Q-Learning"])
-        ped_placement = st.selectbox(
-            "Pedestrian Placement",
-            ["Standard (Center Corridors)", "High Threat (Block Optimal Path)"]
+        ped_mode = st.selectbox(
+            "Pedestrian Range / Behavior",
+            [
+                "Wide 2D Free-Roam (Full Aisles)",
+                "Extended Multi-Turn Loop (8-11 Cells)",
+                "Standard 1D Corridor (Original 5 Cells)"
+            ]
         )
-        threat_mode = ped_placement.startswith("High Threat")
+        threat_bias = st.slider(
+            "Cross-Path Threat Bias", 0.0, 1.0, 0.45, 0.05,
+            disabled=not ped_mode.startswith("Wide 2D")
+        )
         slip_prob = st.slider("Steering Slip Prob", 0.0, 0.30, 0.10, 0.05)
-        ped_pause = st.slider("Pedestrian Pause Prob", 0.0, 0.50, 0.20, 0.05)
-        prefer_yield = st.checkbox("Auto-pick episode with WAIT/YIELD", value=True)
+        ped_pause = st.slider("Pedestrian Pause Prob", 0.0, 0.50, 0.15, 0.05)
+        prefer_yield = st.checkbox("Auto-pick episode with threat & yield", value=True)
         w_ql = 0.5
     else:
         agent_choice = st.selectbox("Policy", ["Hybrid Ensemble", "Q-Learning", "SARSA"])
@@ -650,7 +814,8 @@ with st.sidebar:
         slip_prob = st.slider("Steering Slip Prob", 0.0, 0.30, 0.15, 0.05)
         dropout_rate = st.slider("Sensor Dropout Rate", 0.0, 0.50, 0.20, 0.05)
         handler = st.selectbox("Dropout Handler", ["dead_reckoning", "forward_fill", "random"])
-        threat_mode = False
+        ped_mode = "Standard"
+        threat_bias = 0.0
 
     seed = st.number_input("Simulation Seed", min_value=1, max_value=99999, value=2025, step=1)
     play_speed = st.slider("Auto-Play Delay (sec/step)", 0.15, 1.50, 0.55, 0.05)
@@ -662,34 +827,37 @@ active_seed = int(seed) + st.session_state.get("seed_bump", 0)
 
 cfg_key = (
     scenario, map_name, agent_choice, active_seed, slip_prob,
-    (ped_pause, prefer_yield, threat_mode) if scenario.startswith("Dynamic") else (dropout_rate, handler, w_ql)
+    (ped_mode, threat_bias, ped_pause, prefer_yield) if scenario.startswith("Dynamic")
+    else (dropout_rate, handler, w_ql)
 )
 if st.session_state.get("cfg_key") != cfg_key:
     if scenario.startswith("Dynamic"):
-        grid, ped_paths, history = rollout_dynamic_episode(
+        grid, ped_paths, ped_zones, history = rollout_dynamic_episode(
             map_name, bundle["maps"][map_name], bundle, agent_type=agent_choice,
+            ped_mode=ped_mode, threat_bias=threat_bias,
             slip_prob=slip_prob, ped_pause_prob=ped_pause,
-            prefer_yield=prefer_yield, threat_mode=threat_mode, base_seed=active_seed
+            prefer_yield=prefer_yield, base_seed=active_seed
         )
     else:
-        grid, ped_paths, history = rollout_static_episode(
+        grid, ped_paths, ped_zones, history = rollout_static_episode(
             map_name, bundle["maps"][map_name], bundle, policy_mode=agent_choice,
             w_ql=w_ql, slip_prob=slip_prob, dropout_rate=dropout_rate,
             handler=handler, seed=active_seed
         )
     st.session_state["cfg_key"] = cfg_key
-    st.session_state["sim_data"] = (grid, ped_paths, history)
+    st.session_state["sim_data"] = (grid, ped_paths, ped_zones, history)
     st.session_state["frame_idx"] = 0
 
-grid, ped_paths, history = st.session_state["sim_data"]
+grid, ped_paths, ped_zones, history = st.session_state["sim_data"]
 max_frame = len(history) - 1
 
 final_step = history[-1]
-c1, c2, c3, c4 = st.columns(4)
+c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric("Final Outcome", final_step["outcome"].upper())
 c2.metric("Total Steps", f"{max_frame}")
 c3.metric("Cumulative Return", f"{final_step['total_reward']:+.2f}")
 c4.metric("Yield / Wait Count", f"{sum(1 for x in history if x['waited'])}")
+c5.metric("Close Encounters (d≤2)", f"{sum(1 for x in history if x.get('close_call'))}")
 
 col_play, col_prev, col_next, col_slider = st.columns([1.2, 0.8, 0.8, 4.2])
 play_clicked = col_play.button("▶ Auto Play", use_container_width=True)
@@ -712,7 +880,7 @@ def _draw_frame(idx):
         grid, map_name, bundle, scenario, agent_choice,
         w_ql=w_ql, cur_peds=h_cur["peds"], cur_ped_deltas=h_cur["ped_deltas"]
     ) if show_policy else None
-    fig = render_step_figure(grid, ped_paths, history, idx, title_text, policy_map=pol)
+    fig = render_step_figure(grid, ped_paths, ped_zones, history, idx, title_text, policy_map=pol)
     plot_slot.pyplot(fig, clear_figure=True)
     plt.close(fig)
 
@@ -729,7 +897,8 @@ with st.expander("📋 View Full Step-by-Step Trajectory Log"):
     df_log = pd.DataFrame([
         {
             "Step": x["step"], "Car Pos": str(x["car"]), "Pedestrians": str(x["peds"]),
-            "Action": x["action"], "Slipped": x["slipped"], "Sensor Drop": x["dropped"],
+            "Action": x["action"], "Close (d≤2)": x.get("close_call", False),
+            "Slipped": x["slipped"], "Sensor Drop": x["dropped"],
             "Reward": round(x["reward"], 2), "Total Return": round(x["total_reward"], 2),
             "Status": x["outcome"]
         }
