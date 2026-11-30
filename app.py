@@ -105,18 +105,15 @@ def build_dynamic_features(grid, goal, c_pos, peds, p_dels):
 def get_dynamic_tab_q(bundle, map_name, c_pos, peds):
     if len(peds) < 2:
         return np.zeros(5)
-    ts = (c_pos[0], c_pos[1], peds[0][0], peds[0][1], peds[1][0], peds[1][1])
-    if "dynamic_tab_models" in bundle and map_name in bundle["dynamic_tab_models"]:
-        q_val = bundle["dynamic_tab_models"][map_name].get(ts)
-        if q_val is not None and not np.allclose(q_val, 0.0):
-            return q_val
     if "dynamic_tab_local" in bundle and map_name in bundle["dynamic_tab_local"]:
         d0 = abs(peds[0][0] - c_pos[0]) + abs(peds[0][1] - c_pos[1])
         d1 = abs(peds[1][0] - c_pos[0]) + abs(peds[1][1] - c_pos[1])
         near = peds[0] if d0 <= d1 else peds[1]
-        dr = max(-3, min(3, near[0] - c_pos[0]))
-        dc = max(-3, min(3, near[1] - c_pos[1]))
-        return bundle["dynamic_tab_local"][map_name].get((c_pos[0], c_pos[1], dr, dc), np.zeros(5))
+        dr = near[0] - c_pos[0]
+        dc = near[1] - c_pos[1]
+        key = (c_pos[0], c_pos[1], 99, 99) if (abs(dr) > 2 or abs(dc) > 2) else (c_pos[0], c_pos[1], dr, dc)
+        return bundle["dynamic_tab_local"][map_name].get(key, np.zeros(5))
+    ts = (c_pos[0], c_pos[1], peds[0][0], peds[0][1], peds[1][0], peds[1][1])
     return bundle["q_tab_dynamic"].get(ts, np.zeros(5))
 
 
