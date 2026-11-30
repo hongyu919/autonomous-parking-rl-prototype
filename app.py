@@ -1,9 +1,10 @@
 # ==============================================================================
-# app.py — Autonomous Parking RL Interactive Prototype (Multi-Map Dynamic + Static)
+# app.py — Autonomous Parking RL Interactive Prototype (With Live Policy Map)
 # ==============================================================================
 import os
 import pickle
 import time
+from collections import deque
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -13,6 +14,8 @@ st.set_page_config(page_title="Autonomous Parking RL Prototype", layout="wide")
 
 ACTION_NAMES_4 = ["UP", "DOWN", "LEFT", "RIGHT"]
 ACTION_NAMES_5 = ["UP", "DOWN", "LEFT", "RIGHT", "WAIT"]
+ACTION_ARROWS_4 = ["↑", "↓", "←", "→"]
+ACTION_ARROWS_5 = ["↑", "↓", "←", "→", "W"]
 DELTAS = {0: (-1, 0), 1: (1, 0), 2: (0, -1), 3: (0, 1), 4: (0, 0)}
 
 
@@ -47,8 +50,131 @@ def get_static_q_value(q_dict, state, n_actions=4):
 
 
 def blend_q_vector(q1, q2, w_ql=0.5):
-    """Raw scale-preserving linear Q-blending so confidence/risk margins decide."""
     return w_ql * q1 + (1.0 - w_ql) * q2
+
+
+def get_shortest_path_cells(grid, start, goal):
+    rows, cols = len(grid), len(grid[0])
+    q = deque([start])
+    parent = {start: None}
+    while q:
+        cur = q.popleft()
+        if cur == goal:
+            break
+        for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+            nr, nc = cur[0] + dr, cur[1] + dc
+            if 0 <= nr < rows and 0 <= nc < cols and grid[nr][nc] != "#" and (nr, nc) not in parent:
+                parent[(nr, nc)] = cur
+                q.append((nr, nc))
+    path = set()
+    if goal in parent:
+        node = goal
+        while node is not None:
+            path.add(node)
+            node = parent[node]
+    return path
+
+
+def best_subwindow(cand, target_cells, max_len=5):
+    if len(cand) <= max_len:
+        return cand
+    best_sub = cand[:max_len]
+    best_hits = len(set(best_sub) & target_cells)
+    for i in range(1, len(cand) - max_len + 1):
+        sub = cand[i:i + max_len]
+        hits = len(set(sub) & target_cells)
+        if hits > best_hits:
+            best_hits = hits
+            best_sub = sub
+    return best_sub
+
+
+def build_dynamic_features(grid, goal, c_pos, peds, p_dels):
+    rows, cols = len(grid), len(grid[0])
+    r, c = c_pos
+    gr, gc = goal
+    dists = [abs(pr - r) + abs(pc - c) for (pr, pc) in peds]
+    ni = int(np.argmin(dists))
+    pr, pc = peds[ni]
+    pdr, pdc = p_dels[ni]
+    min_d = dists[ni]
+    pset = set(peds)
+    blk = []
+    for a in range(4):
+        dr, dc = DELTAS[a]
+        nr, nc = r + dr, c + dc
+        blk.append(
+            1.0 if (nr < 0 or nr >= rows or nc < 0 or nc >= cols or grid[nr][nc] == "#" or (nr, nc) in pset)
+            else 0.0
+        )
+    return np.array([
+        r / max(rows - 1, 1), c / max(cols - 1, 1),
+        (gr - r) / float(rows), (gc - c) / float(cols),
+        (pr - r) / float(rows), (pc - c) / float(cols),
+        min_d / float(rows + cols), 1.0 if min_d <= 2 else 0.0,
+        float(pdr), float(pdc), blk[0], blk[1], blk[2], blk[3]
+    ], dtype=np.float32)
+
+
+def compute_policy_grid(grid, map_name, bundle, scenario, agent_choice,
+                        w_ql=0.5, cur_peds=None, cur_ped_deltas=None):
+    """Returns {(r, c): (arrow_symbol, is_known, max_q)} for every drivable cell."""
+    rows, cols = len(grid), len(grid[0])
+    goal = next((r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "G")
+    policy_map = {}
+
+    if scenario.startswith("Dynamic"):
+        peds = cur_peds or []
+        p_dels = cur_ped_deltas or [(0, 0)] * len(peds)
+        if "dynamic_tab_models" in bundle and map_name in bundle["dynamic_tab_models"]:
+            q_tab = bundle["dynamic_tab_models"][map_name]
+        else:
+            q_tab = bundle["q_tab_dynamic"]
+
+        for r in range(rows):
+            for c in range(cols):
+                if grid[r][c] not in (".", "S"):
+                    continue
+                if agent_choice == "Double DQN":
+                    feat = build_dynamic_features(grid, goal, (r, c), peds, p_dels)
+                    q_vals = predict_dqn_q(feat, bundle)
+                    best_a = int(np.argmax(q_vals))
+                    policy_map[(r, c)] = (ACTION_ARROWS_5[best_a], True, float(np.max(q_vals)))
+                else:
+                    ts = (r, c, peds[0][0], peds[0][1], peds[1][0], peds[1][1])
+                    q_vals = q_tab.get(ts, np.zeros(5))
+                    if np.allclose(q_vals, 0.0):
+                        policy_map[(r, c)] = ("·", False, 0.0)
+                    else:
+                        best_a = int(np.argmax(q_vals))
+                        policy_map[(r, c)] = (ACTION_ARROWS_5[best_a], True, float(np.max(q_vals)))
+    else:
+        if "static_models" in bundle and map_name in bundle["static_models"]:
+            q_ql = bundle["static_models"][map_name]["ql"]
+            q_sa = bundle["static_models"][map_name]["sa"]
+        else:
+            q_ql = bundle["q_ql_static"]
+            q_sa = bundle["q_sa_static"]
+
+        for r in range(rows):
+            for c in range(cols):
+                if grid[r][c] not in (".", "S"):
+                    continue
+                s = (r, c)
+                if agent_choice == "Q-Learning":
+                    q_vals = get_static_q_value(q_ql, s, 4)
+                elif agent_choice == "SARSA":
+                    q_vals = get_static_q_value(q_sa, s, 4)
+                else:
+                    q_vals = blend_q_vector(get_static_q_value(q_ql, s, 4),
+                                            get_static_q_value(q_sa, s, 4), w_ql)
+                if np.allclose(q_vals, 0.0):
+                    policy_map[(r, c)] = ("·", False, 0.0)
+                else:
+                    best_a = int(np.argmax(q_vals))
+                    policy_map[(r, c)] = (ACTION_ARROWS_4[best_a], True, float(np.max(q_vals)))
+
+    return policy_map
 
 
 def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensemble",
@@ -83,7 +209,7 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
                                   get_static_q_value(q_sa, s, 4), w_ql)
 
     history = [{
-        "step": 0, "car": pos, "peds": [], "action": "START", "action_idx": None,
+        "step": 0, "car": pos, "peds": [], "ped_deltas": [], "action": "START", "action_idx": None,
         "waited": False, "slipped": False, "dropped": False,
         "reward": 0.0, "total_reward": 0.0, "q_vals": _get_q(pos), "outcome": "start"
     }]
@@ -112,7 +238,6 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
             a = int(rng.integers(4))
         else:
             q_vals = _get_q(obs)
-            # Apply light anti-oscillation penalty to states already visited in this episode
             decision_q = q_vals.copy()
             for act_i in range(4):
                 dr_i, dc_i = DELTAS[act_i]
@@ -152,7 +277,7 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
 
         total_ret += r
         history.append({
-            "step": step, "car": pos, "peds": [], "action": ACTION_NAMES_4[a],
+            "step": step, "car": pos, "peds": [], "ped_deltas": [], "action": ACTION_NAMES_4[a],
             "action_idx": a, "waited": False, "slipped": slipped, "dropped": dropped,
             "reward": r, "total_reward": total_ret, "q_vals": q_vals, "outcome": outcome
         })
@@ -164,7 +289,8 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
 
 def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
                             slip_prob=0.10, ped_pause_prob=0.20,
-                            prefer_yield=True, base_seed=2025, max_steps=65):
+                            prefer_yield=True, threat_mode=False,
+                            base_seed=2025, max_steps=65):
     grid = [list(r) for r in layout]
     rows, cols = len(grid), len(grid[0])
     start = next((r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "S")
@@ -200,20 +326,28 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
         if len(run) >= 3:
             cands.append(run)
 
-    cands.sort(
-        key=lambda p: len(p) - 0.6 * (abs(np.mean([x[0] for x in p]) - rows / 2.0) +
-                                      abs(np.mean([x[1] for x in p]) - cols / 2.0)),
-        reverse=True,
-    )
+    opt_cells = get_shortest_path_cells(grid, start, goal)
+    if threat_mode:
+        cands.sort(
+            key=lambda p: (len(set(p) & opt_cells), len(p)),
+            reverse=True,
+        )
+    else:
+        cands.sort(
+            key=lambda p: len(p) - 0.6 * (abs(np.mean([x[0] for x in p]) - rows / 2.0) +
+                                          abs(np.mean([x[1] for x in p]) - cols / 2.0)),
+            reverse=True,
+        )
+
     ped_paths, used = [], set()
     for cand in cands:
-        if not (set(cand) & used):
-            ped_paths.append(cand[:5])
-            used.update(cand[:5])
+        seg = best_subwindow(cand, opt_cells, 5) if threat_mode else cand[:5]
+        if not (set(seg) & used):
+            ped_paths.append(seg)
+            used.update(seg)
         if len(ped_paths) == 2:
             break
 
-    # Fallback for narrow / winding maps with fewer than 2 straight corridors of length >= 3
     if len(ped_paths) < 2:
         short_cands = []
         for r in range(rows):
@@ -224,6 +358,8 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
             for c in range(cols):
                 if (r, c) in safe and (r + 1, c) in safe:
                     short_cands.append([(r, c), (r + 1, c)])
+        if threat_mode:
+            short_cands.sort(key=lambda p: len(set(p) & opt_cells), reverse=True)
         for cand in short_cands:
             if not (set(cand) & used):
                 ped_paths.append(cand)
@@ -268,48 +404,29 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
                 out.append((p[nxt][0] - p[idx][0], p[nxt][1] - p[idx][1]))
             return out
 
-        def _features(c_pos, peds, p_dels):
-            r, c = c_pos
-            gr, gc = goal
-            dists = [abs(pr - r) + abs(pc - c) for (pr, pc) in peds]
-            ni = int(np.argmin(dists))
-            pr, pc = peds[ni]
-            pdr, pdc = p_dels[ni]
-            min_d = dists[ni]
-            pset = set(peds)
-            blk = []
-            for a in range(4):
-                dr, dc = DELTAS[a]
-                nr, nc = r + dr, c + dc
-                blk.append(1.0 if (nr < 0 or nr >= rows or nc < 0 or nc >= cols or grid[nr][nc] == "#" or (nr, nc) in pset) else 0.0)
-            return np.array([
-                r / max(rows - 1, 1), c / max(cols - 1, 1),
-                (gr - r) / float(rows), (gc - c) / float(cols),
-                (pr - r) / float(rows), (pc - c) / float(cols),
-                min_d / float(rows + cols), 1.0 if min_d <= 2 else 0.0,
-                float(pdr), float(pdc), blk[0], blk[1], blk[2], blk[3]
-            ], dtype=np.float32)
-
         def _q_for_state(c_pos, peds, p_dels):
             if agent_type == "Double DQN":
-                return predict_dqn_q(_features(c_pos, peds, p_dels), bundle)
+                return predict_dqn_q(build_dynamic_features(grid, goal, c_pos, peds, p_dels), bundle)
             ts = (c_pos[0], c_pos[1], peds[0][0], peds[0][1], peds[1][0], peds[1][1])
             if "dynamic_tab_models" in bundle and map_name in bundle["dynamic_tab_models"]:
                 return bundle["dynamic_tab_models"][map_name].get(ts, np.zeros(5))
             return bundle["q_tab_dynamic"].get(ts, np.zeros(5))
 
         init_peds = _ped_pos()
+        init_dels = _ped_deltas()
         hist = [{
-            "step": 0, "car": car, "peds": init_peds, "action": "START", "action_idx": None,
+            "step": 0, "car": car, "peds": init_peds, "ped_deltas": init_dels,
+            "action": "START", "action_idx": None,
             "waited": False, "slipped": False, "dropped": False,
             "reward": 0.0, "total_reward": 0.0,
-            "q_vals": _q_for_state(car, init_peds, _ped_deltas()), "outcome": "start"
+            "q_vals": _q_for_state(car, init_peds, init_dels), "outcome": "start"
         }]
         total_ret, yields = 0.0, 0
 
         for step in range(1, max_steps + 1):
             cur_peds = _ped_pos()
-            q_vals = _q_for_state(car, cur_peds, _ped_deltas())
+            cur_dels = _ped_deltas()
+            q_vals = _q_for_state(car, cur_peds, cur_dels)
             a = int(rng.choice(np.flatnonzero(np.isclose(q_vals, np.max(q_vals)))))
 
             old_car = car
@@ -330,8 +447,9 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
                 car = (nr, nc)
                 total_ret += -10.0
                 hist.append({
-                    "step": step, "car": car, "peds": cur_peds, "action": ACTION_NAMES_5[a],
-                    "action_idx": a, "waited": False, "slipped": slipped, "dropped": False,
+                    "step": step, "car": car, "peds": cur_peds, "ped_deltas": cur_dels,
+                    "action": ACTION_NAMES_5[a], "action_idx": a,
+                    "waited": False, "slipped": slipped, "dropped": False,
                     "reward": -10.0, "total_reward": total_ret, "q_vals": q_vals, "outcome": "car_crash"
                 })
                 break
@@ -346,6 +464,7 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
                     nxt = p_idx[i] + p_dir[i]
                 p_idx[i] = nxt
             new_peds = _ped_pos()
+            new_dels = _ped_deltas()
 
             ped_hit = any(
                 car == new_peds[i] or (cur_peds[i] == car and new_peds[i] == old_car)
@@ -367,8 +486,9 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
 
             total_ret += r
             hist.append({
-                "step": step, "car": car, "peds": new_peds, "action": ACTION_NAMES_5[a],
-                "action_idx": a, "waited": waited, "slipped": slipped, "dropped": False,
+                "step": step, "car": car, "peds": new_peds, "ped_deltas": new_dels,
+                "action": ACTION_NAMES_5[a], "action_idx": a,
+                "waited": waited, "slipped": slipped, "dropped": False,
                 "reward": float(r), "total_reward": float(total_ret), "q_vals": q_vals, "outcome": outcome
             })
             if done:
@@ -384,7 +504,7 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
     return grid, ped_paths, best_hist
 
 
-def render_step_figure(grid, ped_paths, history, frame_idx, title_label):
+def render_step_figure(grid, ped_paths, history, frame_idx, title_label, policy_map=None):
     rows, cols = len(grid), len(grid[0])
     h = history[frame_idx]
     action_labels = ACTION_NAMES_5 if len(h["q_vals"]) == 5 else ACTION_NAMES_4
@@ -402,7 +522,7 @@ def render_step_figure(grid, ped_paths, history, frame_idx, title_label):
         for (pr, pc) in p_path:
             base_img[pr, pc] = [1.00, 0.93, 0.84]
 
-    fig, (ax_g, ax_q) = plt.subplots(1, 2, figsize=(10.5, 4.7), gridspec_kw={"width_ratios": [1.25, 1.0]})
+    fig, (ax_g, ax_q) = plt.subplots(1, 2, figsize=(10.8, 4.9), gridspec_kw={"width_ratios": [1.28, 1.0]})
     ax_g.imshow(base_img)
 
     for r in range(rows):
@@ -411,9 +531,28 @@ def render_step_figure(grid, ped_paths, history, frame_idx, title_label):
             if ch == "#":
                 ax_g.text(c, r, "CAR", color="#E2E8F0", ha="center", va="center", fontsize=6.5, fontweight="bold")
             elif ch == "S":
-                ax_g.text(c, r, "START", color="#1D4ED8", ha="center", va="center", fontsize=6.8, fontweight="bold")
+                y_off = r - 0.28 if policy_map else r
+                ax_g.text(c, y_off, "START", color="#1D4ED8", ha="center", va="center", fontsize=6.2, fontweight="bold")
             elif ch == "G":
                 ax_g.text(c, r, "BAY", color="#047857", ha="center", va="center", fontsize=7.5, fontweight="bold")
+
+    # Overlay full-grid policy arrows
+    if policy_map:
+        occupied = {h["car"]} | set(h["peds"])
+        font_sz = 12 if max(rows, cols) <= 8 else 9.5
+        for (r, c), (sym, is_known, _) in policy_map.items():
+            if (r, c) in occupied:
+                continue
+            y_pos_txt = r + 0.14 if grid[r][c] == "S" else r
+            if not is_known:
+                ax_g.text(c, y_pos_txt, sym, color="#94A3B8", ha="center", va="center",
+                          fontsize=font_sz + 2, fontweight="bold", zorder=3)
+            elif sym == "W":
+                ax_g.text(c, y_pos_txt, "W", color="#7C3AED", ha="center", va="center",
+                          fontsize=font_sz - 1, fontweight="bold", zorder=3)
+            else:
+                ax_g.text(c, y_pos_txt, sym, color="#0F172A", ha="center", va="center",
+                          fontsize=font_sz, fontweight="bold", alpha=0.68, zorder=3)
 
     for p_path in ped_paths:
         ax_g.plot([c for (_, c) in p_path], [r for (r, _) in p_path], color="#EA580C", linestyle="--", lw=1.5, alpha=0.65)
@@ -447,7 +586,8 @@ def render_step_figure(grid, ped_paths, history, frame_idx, title_label):
     ax_g.grid(which="minor", color="#CBD5E1", lw=0.9)
     ax_g.set_xticks(range(cols))
     ax_g.set_yticks(range(rows))
-    ax_g.set_title(f"Step {h['step']} / {len(history) - 1}  |  Position: {h['car']}", fontweight="bold")
+    sub_pol = " | Policy: ↑↓←→ Move, W=Wait, ·=Unseen" if policy_map else ""
+    ax_g.set_title(f"Step {h['step']} / {len(history) - 1} | Pos: {h['car']}{sub_pol}", fontweight="bold", fontsize=9.5)
 
     q_vals = np.asarray(h["q_vals"], dtype=np.float64)
     y_pos = np.arange(len(action_labels))
@@ -491,18 +631,26 @@ with st.sidebar:
         ["Dynamic Pedestrian Lot (2 Pedestrians)", "Static / Noisy Lot (Multi-Map)"]
     )
     map_name = st.selectbox("Parking Map Layout", list(bundle["maps"].keys()))
+    show_policy = st.checkbox("🧭 Show Learned Policy Arrows", value=True)
 
     if scenario.startswith("Dynamic"):
         agent_choice = st.selectbox("Agent", ["Double DQN", "Tabular Q-Learning"])
+        ped_placement = st.selectbox(
+            "Pedestrian Placement",
+            ["Standard (Center Corridors)", "High Threat (Block Optimal Path)"]
+        )
+        threat_mode = ped_placement.startswith("High Threat")
         slip_prob = st.slider("Steering Slip Prob", 0.0, 0.30, 0.10, 0.05)
         ped_pause = st.slider("Pedestrian Pause Prob", 0.0, 0.50, 0.20, 0.05)
         prefer_yield = st.checkbox("Auto-pick episode with WAIT/YIELD", value=True)
+        w_ql = 0.5
     else:
         agent_choice = st.selectbox("Policy", ["Hybrid Ensemble", "Q-Learning", "SARSA"])
         w_ql = st.slider("Hybrid Weight (w_QL)", 0.0, 1.0, 0.5, 0.1)
         slip_prob = st.slider("Steering Slip Prob", 0.0, 0.30, 0.15, 0.05)
         dropout_rate = st.slider("Sensor Dropout Rate", 0.0, 0.50, 0.20, 0.05)
         handler = st.selectbox("Dropout Handler", ["dead_reckoning", "forward_fill", "random"])
+        threat_mode = False
 
     seed = st.number_input("Simulation Seed", min_value=1, max_value=99999, value=2025, step=1)
     play_speed = st.slider("Auto-Play Delay (sec/step)", 0.15, 1.50, 0.55, 0.05)
@@ -514,14 +662,14 @@ active_seed = int(seed) + st.session_state.get("seed_bump", 0)
 
 cfg_key = (
     scenario, map_name, agent_choice, active_seed, slip_prob,
-    (ped_pause, prefer_yield) if scenario.startswith("Dynamic") else (dropout_rate, handler, w_ql)
+    (ped_pause, prefer_yield, threat_mode) if scenario.startswith("Dynamic") else (dropout_rate, handler, w_ql)
 )
 if st.session_state.get("cfg_key") != cfg_key:
     if scenario.startswith("Dynamic"):
         grid, ped_paths, history = rollout_dynamic_episode(
             map_name, bundle["maps"][map_name], bundle, agent_type=agent_choice,
             slip_prob=slip_prob, ped_pause_prob=ped_pause,
-            prefer_yield=prefer_yield, base_seed=active_seed
+            prefer_yield=prefer_yield, threat_mode=threat_mode, base_seed=active_seed
         )
     else:
         grid, ped_paths, history = rollout_static_episode(
@@ -555,19 +703,27 @@ st.session_state["frame_idx"] = col_slider.slider(
 )
 
 plot_slot = st.empty()
-
 title_text = f"{agent_choice} ({map_name})"
+
+
+def _draw_frame(idx):
+    h_cur = history[idx]
+    pol = compute_policy_grid(
+        grid, map_name, bundle, scenario, agent_choice,
+        w_ql=w_ql, cur_peds=h_cur["peds"], cur_ped_deltas=h_cur["ped_deltas"]
+    ) if show_policy else None
+    fig = render_step_figure(grid, ped_paths, history, idx, title_text, policy_map=pol)
+    plot_slot.pyplot(fig, clear_figure=True)
+    plt.close(fig)
+
+
 if play_clicked:
     for idx in range(st.session_state["frame_idx"], max_frame + 1):
         st.session_state["frame_idx"] = idx
-        fig = render_step_figure(grid, ped_paths, history, idx, title_text)
-        plot_slot.pyplot(fig, clear_figure=True)
-        plt.close(fig)
+        _draw_frame(idx)
         time.sleep(play_speed)
 else:
-    fig = render_step_figure(grid, ped_paths, history, st.session_state["frame_idx"], title_text)
-    plot_slot.pyplot(fig, clear_figure=True)
-    plt.close(fig)
+    _draw_frame(st.session_state["frame_idx"])
 
 with st.expander("📋 View Full Step-by-Step Trajectory Log"):
     df_log = pd.DataFrame([
