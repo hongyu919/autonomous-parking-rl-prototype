@@ -1,5 +1,5 @@
 # ==============================================================================
-# app.py — Autonomous Parking RL Interactive Prototype (Streamlit)
+# app.py — Autonomous Parking RL Interactive Prototype (Streamlit, Multi-Map Fix)
 # ==============================================================================
 import os
 import pickle
@@ -16,9 +16,6 @@ ACTION_NAMES_5 = ["UP", "DOWN", "LEFT", "RIGHT", "WAIT"]
 DELTAS = {0: (-1, 0), 1: (1, 0), 2: (0, -1), 3: (0, 1), 4: (0, 0)}
 
 
-# ------------------------------------------------------------------------------
-# 1. Load Exported Models & Helper Inference
-# ------------------------------------------------------------------------------
 @st.cache_resource
 def load_bundle(path="parking_demo_bundle.pkl"):
     if not os.path.exists(path):
@@ -28,7 +25,6 @@ def load_bundle(path="parking_demo_bundle.pkl"):
 
 
 def predict_dqn_q(feat, bundle):
-    """Fast pure-NumPy forward pass using exported Double DQN weights."""
     w = bundle["dqn_weights"]
     if bundle["dqn_backend"] == "PyTorch":
         z1 = feat @ w["net.0.weight"].T + w["net.0.bias"]
@@ -57,10 +53,7 @@ def blend_q_vector(q1, q2, w_ql=0.5):
     return w_ql * _norm(q1) + (1.0 - w_ql) * _norm(q2)
 
 
-# ------------------------------------------------------------------------------
-# 2. Lightweight Simulation Rollout Generators (Static + Dynamic Pedestrian)
-# ------------------------------------------------------------------------------
-def rollout_static_episode(layout, bundle, policy_mode="Hybrid Ensemble",
+def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensemble",
                            w_ql=0.5, slip_prob=0.15, dropout_rate=0.20,
                            handler="dead_reckoning", seed=42, max_steps=80):
     grid = [list(r) for r in layout]
@@ -74,8 +67,13 @@ def rollout_static_episode(layout, bundle, policy_mode="Hybrid Ensemble",
     last_action = None
     total_ret = 0.0
 
-    q_ql = bundle["q_ql_static"]
-    q_sa = bundle["q_sa_static"]
+    # Load Q-tables matching the currently selected map
+    if "static_models" in bundle and map_name in bundle["static_models"]:
+        q_ql = bundle["static_models"][map_name]["ql"]
+        q_sa = bundle["static_models"][map_name]["sa"]
+    else:
+        q_ql = bundle["q_ql_static"]
+        q_sa = bundle["q_sa_static"]
 
     def _get_q(s):
         if policy_mode == "Q-Learning":
@@ -93,7 +91,6 @@ def rollout_static_episode(layout, bundle, policy_mode="Hybrid Ensemble",
     }]
 
     for step in range(1, max_steps + 1):
-        # Sensor observation with possible packet dropout
         dropped = bool(rng.random() < dropout_rate)
         if not dropped:
             obs = pos
@@ -119,7 +116,6 @@ def rollout_static_episode(layout, bundle, policy_mode="Hybrid Ensemble",
             q_vals = _get_q(obs)
             a = int(rng.choice(np.flatnonzero(np.isclose(q_vals, np.max(q_vals)))))
 
-        # Execution with steering slip
         exec_a = a
         slipped = bool(rng.random() < slip_prob)
         if slipped:
@@ -165,7 +161,6 @@ def rollout_dynamic_episode(layout, bundle, agent_type="Double DQN",
     start = next((r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "S")
     goal = next((r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "G")
 
-    # Discover 2 pedestrian patrol corridors matching Cell 12 logic
     safe = {
         (r, c) for r in range(rows) for c in range(cols)
         if grid[r][c] == "."
@@ -347,9 +342,6 @@ def rollout_dynamic_episode(layout, bundle, agent_type="Double DQN",
     return grid, ped_paths, best_hist
 
 
-# ------------------------------------------------------------------------------
-# 3. Render Frame (Left: 8x8 Grid | Right: Live Q-Values)
-# ------------------------------------------------------------------------------
 def render_step_figure(grid, ped_paths, history, frame_idx, title_label):
     rows, cols = len(grid), len(grid[0])
     h = history[frame_idx]
@@ -415,7 +407,6 @@ def render_step_figure(grid, ped_paths, history, frame_idx, title_label):
     ax_g.set_yticks(range(rows))
     ax_g.set_title(f"Step {h['step']} / {len(history) - 1}  |  Position: {h['car']}", fontweight="bold")
 
-    # Right panel: Q-value bars
     q_vals = np.asarray(h["q_vals"], dtype=np.float64)
     y_pos = np.arange(len(action_labels))
     bar_cols = [
@@ -444,9 +435,6 @@ def render_step_figure(grid, ped_paths, history, frame_idx, title_label):
     return fig
 
 
-# ------------------------------------------------------------------------------
-# 4. Main Streamlit UI
-# ------------------------------------------------------------------------------
 st.title("🚗 Autonomous Parking RL — Interactive Playback Prototype")
 
 bundle = load_bundle()
@@ -482,7 +470,6 @@ with st.sidebar:
 
 active_seed = int(seed) + st.session_state.get("seed_bump", 0)
 
-# Generate trajectory whenever settings change
 cfg_key = (
     scenario, agent_choice, active_seed, slip_prob,
     ped_pause if scenario.startswith("Dynamic") else (map_name, dropout_rate, handler, w_ql)
@@ -496,7 +483,7 @@ if st.session_state.get("cfg_key") != cfg_key:
         )
     else:
         grid, ped_paths, history = rollout_static_episode(
-            bundle["maps"][map_name], bundle, policy_mode=agent_choice,
+            map_name, bundle["maps"][map_name], bundle, policy_mode=agent_choice,
             w_ql=w_ql, slip_prob=slip_prob, dropout_rate=dropout_rate,
             handler=handler, seed=active_seed
         )
@@ -507,7 +494,6 @@ if st.session_state.get("cfg_key") != cfg_key:
 grid, ped_paths, history = st.session_state["sim_data"]
 max_frame = len(history) - 1
 
-# Top KPI summary bar
 final_step = history[-1]
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Final Outcome", final_step["outcome"].upper())
@@ -515,7 +501,6 @@ c2.metric("Total Steps", f"{max_frame}")
 c3.metric("Cumulative Return", f"{final_step['total_reward']:+.2f}")
 c4.metric("Yield / Wait Count", f"{sum(1 for x in history if x['waited'])}")
 
-# Playback controls row
 col_play, col_prev, col_next, col_slider = st.columns([1.2, 0.8, 0.8, 4.2])
 play_clicked = col_play.button("▶ Auto Play", use_container_width=True)
 if col_prev.button("⏮ Prev", use_container_width=True):
@@ -529,15 +514,16 @@ st.session_state["frame_idx"] = col_slider.slider(
 
 plot_slot = st.empty()
 
+title_text = agent_choice if scenario.startswith("Dynamic") else f"{agent_choice} ({map_name})"
 if play_clicked:
     for idx in range(st.session_state["frame_idx"], max_frame + 1):
         st.session_state["frame_idx"] = idx
-        fig = render_step_figure(grid, ped_paths, history, idx, agent_choice)
+        fig = render_step_figure(grid, ped_paths, history, idx, title_text)
         plot_slot.pyplot(fig, clear_figure=True)
         plt.close(fig)
         time.sleep(play_speed)
 else:
-    fig = render_step_figure(grid, ped_paths, history, st.session_state["frame_idx"], agent_choice)
+    fig = render_step_figure(grid, ped_paths, history, st.session_state["frame_idx"], title_text)
     plot_slot.pyplot(fig, clear_figure=True)
     plt.close(fig)
 
