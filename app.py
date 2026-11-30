@@ -102,6 +102,23 @@ def build_dynamic_features(grid, goal, c_pos, peds, p_dels):
         float(pdr), float(pdc), blk[0], blk[1], blk[2], blk[3]
     ], dtype=np.float32)
 
+def get_dynamic_tab_q(bundle, map_name, c_pos, peds):
+    if len(peds) < 2:
+        return np.zeros(5)
+    ts = (c_pos[0], c_pos[1], peds[0][0], peds[0][1], peds[1][0], peds[1][1])
+    if "dynamic_tab_models" in bundle and map_name in bundle["dynamic_tab_models"]:
+        q_val = bundle["dynamic_tab_models"][map_name].get(ts)
+        if q_val is not None and not np.allclose(q_val, 0.0):
+            return q_val
+    if "dynamic_tab_local" in bundle and map_name in bundle["dynamic_tab_local"]:
+        d0 = abs(peds[0][0] - c_pos[0]) + abs(peds[0][1] - c_pos[1])
+        d1 = abs(peds[1][0] - c_pos[0]) + abs(peds[1][1] - c_pos[1])
+        near = peds[0] if d0 <= d1 else peds[1]
+        dr = max(-3, min(3, near[0] - c_pos[0]))
+        dc = max(-3, min(3, near[1] - c_pos[1]))
+        return bundle["dynamic_tab_local"][map_name].get((c_pos[0], c_pos[1], dr, dc), np.zeros(5))
+    return bundle["q_tab_dynamic"].get(ts, np.zeros(5))
+
 
 def compute_policy_grid(grid, map_name, bundle, scenario, agent_choice,
                         w_ql=0.5, cur_peds=None, cur_ped_deltas=None):
@@ -112,10 +129,6 @@ def compute_policy_grid(grid, map_name, bundle, scenario, agent_choice,
     if scenario.startswith("Dynamic"):
         peds = cur_peds or []
         p_dels = cur_ped_deltas or [(0, 0)] * len(peds)
-        if "dynamic_tab_models" in bundle and map_name in bundle["dynamic_tab_models"]:
-            q_tab = bundle["dynamic_tab_models"][map_name]
-        else:
-            q_tab = bundle["q_tab_dynamic"]
 
         for r in range(rows):
             for c in range(cols):
@@ -127,8 +140,7 @@ def compute_policy_grid(grid, map_name, bundle, scenario, agent_choice,
                     best_a = int(np.argmax(q_vals))
                     policy_map[(r, c)] = (ACTION_ARROWS_5[best_a], True, float(np.max(q_vals)))
                 else:
-                    ts = (r, c, peds[0][0], peds[0][1], peds[1][0], peds[1][1])
-                    q_vals = q_tab.get(ts, np.zeros(5))
+                    q_vals = get_dynamic_tab_q(bundle, map_name, (r, c), peds)
                     if np.allclose(q_vals, 0.0):
                         policy_map[(r, c)] = ("·", False, 0.0)
                     else:
@@ -514,10 +526,7 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
         def _q_for_state(c_pos, peds, p_dels):
             if agent_type == "Double DQN":
                 return predict_dqn_q(build_dynamic_features(grid, goal, c_pos, peds, p_dels), bundle)
-            ts = (c_pos[0], c_pos[1], peds[0][0], peds[0][1], peds[1][0], peds[1][1])
-            if "dynamic_tab_models" in bundle and map_name in bundle["dynamic_tab_models"]:
-                return bundle["dynamic_tab_models"][map_name].get(ts, np.zeros(5))
-            return bundle["q_tab_dynamic"].get(ts, np.zeros(5))
+            return get_dynamic_tab_q(bundle, map_name, c_pos, peds)
 
         init_peds = _ped_pos()
         init_dels = _ped_deltas()
