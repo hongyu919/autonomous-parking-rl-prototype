@@ -1,5 +1,5 @@
 # ==============================================================================
-# app.py — Autonomous Parking RL Interactive Prototype (Streamlit, Multi-Map Fix)
+# app.py — Autonomous Parking RL Interactive Prototype (True Confidence-Hybrid)
 # ==============================================================================
 import os
 import pickle
@@ -47,10 +47,8 @@ def get_static_q_value(q_dict, state, n_actions=4):
 
 
 def blend_q_vector(q1, q2, w_ql=0.5):
-    def _norm(v):
-        rng = np.max(v) - np.min(v)
-        return (v - np.min(v)) / rng if rng > 1e-8 else np.zeros_like(v)
-    return w_ql * _norm(q1) + (1.0 - w_ql) * _norm(q2)
+    """Raw scale-preserving linear Q-blending so confidence/risk margins decide."""
+    return w_ql * q1 + (1.0 - w_ql) * q2
 
 
 def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensemble",
@@ -66,8 +64,8 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
     last_obs = start
     last_action = None
     total_ret = 0.0
+    visit_counts = {start: 1}
 
-    # Load Q-tables matching the currently selected map
     if "static_models" in bundle and map_name in bundle["static_models"]:
         q_ql = bundle["static_models"][map_name]["ql"]
         q_sa = bundle["static_models"][map_name]["sa"]
@@ -114,7 +112,13 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
             a = int(rng.integers(4))
         else:
             q_vals = _get_q(obs)
-            a = int(rng.choice(np.flatnonzero(np.isclose(q_vals, np.max(q_vals)))))
+            # Apply light anti-oscillation penalty to states already visited in this episode
+            decision_q = q_vals.copy()
+            for act_i in range(4):
+                dr_i, dc_i = DELTAS[act_i]
+                nxt_cell = (obs[0] + dr_i, obs[1] + dc_i)
+                decision_q[act_i] -= 0.35 * visit_counts.get(nxt_cell, 0)
+            a = int(rng.choice(np.flatnonzero(np.isclose(decision_q, np.max(decision_q)))))
 
         exec_a = a
         slipped = bool(rng.random() < slip_prob)
@@ -137,6 +141,8 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
         else:
             pos = (nr, nc)
             r, done, outcome = -0.1, False, "running"
+
+        visit_counts[pos] = visit_counts.get(pos, 0) + 1
 
         if step == max_steps and not done:
             done, outcome = True, "timeout"
