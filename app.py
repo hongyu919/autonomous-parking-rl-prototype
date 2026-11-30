@@ -1,5 +1,5 @@
 # ==============================================================================
-# app.py — Autonomous Parking RL Interactive Prototype (True Confidence-Hybrid)
+# app.py — Autonomous Parking RL Interactive Prototype (Multi-Map Dynamic + Static)
 # ==============================================================================
 import os
 import pickle
@@ -213,6 +213,34 @@ def rollout_dynamic_episode(layout, bundle, agent_type="Double DQN",
         if len(ped_paths) == 2:
             break
 
+    # Fallback for narrow / winding maps with fewer than 2 straight corridors of length >= 3
+    if len(ped_paths) < 2:
+        short_cands = []
+        for r in range(rows):
+            for c in range(cols - 1):
+                if (r, c) in safe and (r, c + 1) in safe:
+                    short_cands.append([(r, c), (r, c + 1)])
+        for r in range(rows - 1):
+            for c in range(cols):
+                if (r, c) in safe and (r + 1, c) in safe:
+                    short_cands.append([(r, c), (r + 1, c)])
+        for cand in short_cands:
+            if not (set(cand) & used):
+                ped_paths.append(cand)
+                used.update(cand)
+            if len(ped_paths) == 2:
+                break
+
+    while len(ped_paths) < 2:
+        rem = sorted(safe - used)
+        if rem:
+            ped_paths.append([rem[0]])
+            used.add(rem[0])
+        elif safe:
+            ped_paths.append([sorted(safe)[0]])
+        else:
+            ped_paths.append([goal])
+
     trials = 35 if (prefer_yield and agent_type == "Double DQN") else 1
     best_hist = None
     best_score = -1e9
@@ -229,6 +257,9 @@ def rollout_dynamic_episode(layout, bundle, agent_type="Double DQN",
         def _ped_deltas():
             out = []
             for i, p in enumerate(ped_paths):
+                if len(p) <= 1:
+                    out.append((0, 0))
+                    continue
                 idx, d = p_idx[i], p_dir[i]
                 nxt = idx + d
                 if nxt < 0 or nxt >= len(p):
@@ -305,7 +336,7 @@ def rollout_dynamic_episode(layout, bundle, agent_type="Double DQN",
 
             car = (nr, nc)
             for i, p in enumerate(ped_paths):
-                if rng.random() < ped_pause_prob:
+                if len(p) <= 1 or rng.random() < ped_pause_prob:
                     continue
                 nxt = p_idx[i] + p_dir[i]
                 if nxt < 0 or nxt >= len(p):
@@ -457,6 +488,7 @@ with st.sidebar:
         "Environment Mode",
         ["Dynamic Pedestrian Lot (2 Pedestrians)", "Static / Noisy Lot (Multi-Map)"]
     )
+    map_name = st.selectbox("Parking Map Layout", list(bundle["maps"].keys()))
 
     if scenario.startswith("Dynamic"):
         agent_choice = st.selectbox("Agent", ["Double DQN", "Tabular Q-Learning"])
@@ -464,7 +496,6 @@ with st.sidebar:
         ped_pause = st.slider("Pedestrian Pause Prob", 0.0, 0.50, 0.20, 0.05)
         prefer_yield = st.checkbox("Auto-pick episode with WAIT/YIELD", value=True)
     else:
-        map_name = st.selectbox("Parking Map Layout", list(bundle["maps"].keys()))
         agent_choice = st.selectbox("Policy", ["Hybrid Ensemble", "Q-Learning", "SARSA"])
         w_ql = st.slider("Hybrid Weight (w_QL)", 0.0, 1.0, 0.5, 0.1)
         slip_prob = st.slider("Steering Slip Prob", 0.0, 0.30, 0.15, 0.05)
@@ -480,13 +511,13 @@ with st.sidebar:
 active_seed = int(seed) + st.session_state.get("seed_bump", 0)
 
 cfg_key = (
-    scenario, agent_choice, active_seed, slip_prob,
-    ped_pause if scenario.startswith("Dynamic") else (map_name, dropout_rate, handler, w_ql)
+    scenario, map_name, agent_choice, active_seed, slip_prob,
+    (ped_pause, prefer_yield) if scenario.startswith("Dynamic") else (dropout_rate, handler, w_ql)
 )
 if st.session_state.get("cfg_key") != cfg_key:
     if scenario.startswith("Dynamic"):
         grid, ped_paths, history = rollout_dynamic_episode(
-            bundle["maps"]["Primary 8x8 Lot"], bundle, agent_type=agent_choice,
+            bundle["maps"][map_name], bundle, agent_type=agent_choice,
             slip_prob=slip_prob, ped_pause_prob=ped_pause,
             prefer_yield=prefer_yield, base_seed=active_seed
         )
@@ -523,7 +554,7 @@ st.session_state["frame_idx"] = col_slider.slider(
 
 plot_slot = st.empty()
 
-title_text = agent_choice if scenario.startswith("Dynamic") else f"{agent_choice} ({map_name})"
+title_text = f"{agent_choice} ({map_name})"
 if play_clicked:
     for idx in range(st.session_state["frame_idx"], max_frame + 1):
         st.session_state["frame_idx"] = idx
