@@ -518,11 +518,17 @@ cfg_key = (
 )
 if st.session_state.get("cfg_key") != cfg_key:
     if scenario.startswith("Dynamic"):
-    grid, ped_paths, history = rollout_dynamic_episode(
-        map_name, bundle["maps"][map_name], bundle, agent_type=agent_choice,
-        slip_prob=slip_prob, ped_pause_prob=ped_pause,
-        prefer_yield=prefer_yield, base_seed=active_seed
-    )
+        grid, ped_paths, history = rollout_dynamic_episode(
+            map_name, bundle["maps"][map_name], bundle, agent_type=agent_choice,
+            slip_prob=slip_prob, ped_pause_prob=ped_pause,
+            prefer_yield=prefer_yield, base_seed=active_seed
+        )
+    else:
+        grid, ped_paths, history = rollout_static_episode(
+            map_name, bundle["maps"][map_name], bundle, policy_mode=agent_choice,
+            w_ql=w_ql, slip_prob=slip_prob, dropout_rate=dropout_rate,
+            handler=handler, seed=active_seed
+        )
     st.session_state["cfg_key"] = cfg_key
     st.session_state["sim_data"] = (grid, ped_paths, history)
     st.session_state["frame_idx"] = 0
