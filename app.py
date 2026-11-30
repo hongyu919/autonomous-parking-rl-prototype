@@ -116,8 +116,11 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
             decision_q = q_vals.copy()
             for act_i in range(4):
                 dr_i, dc_i = DELTAS[act_i]
-                nxt_cell = (obs[0] + dr_i, obs[1] + dc_i)
-                decision_q[act_i] -= 0.35 * visit_counts.get(nxt_cell, 0)
+                nr_i, nc_i = obs[0] + dr_i, obs[1] + dc_i
+                if nr_i < 0 or nr_i >= rows or nc_i < 0 or nc_i >= cols:
+                    decision_q[act_i] -= 50.0
+                else:
+                    decision_q[act_i] -= min(5.0, 1.5 * visit_counts.get((nr_i, nc_i), 0))
             a = int(rng.choice(np.flatnonzero(np.isclose(decision_q, np.max(decision_q)))))
 
         exec_a = a
