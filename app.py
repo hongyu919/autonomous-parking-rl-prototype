@@ -1,7 +1,8 @@
 # ==============================================================================
-# app.py — Autonomous Parking RL Prototype (Wide-Roam Pedestrians + Live Policy)
+# app.py — Autonomous Parking RL Prototype (Multi-Paradigm + Wide-Roam Pedestrians)
 # ==============================================================================
 import os
+from pathlib import Path
 import pickle
 import time
 from collections import deque
@@ -19,9 +20,27 @@ ACTION_ARROWS_5 = ["↑", "↓", "←", "→", "W"]
 DELTAS = {0: (-1, 0), 1: (1, 0), 2: (0, -1), 3: (0, 1), 4: (0, 0)}
 DIRS_4 = [(-1, 0), (1, 0), (0, -1), (0, 1)]
 
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_BUNDLE_PATH = BASE_DIR / "parking_demo_bundle.pkl"
+
+STATIC_ALGO_OPTIONS = [
+    "Hybrid Ensemble",
+    "DP (Value Iteration)",
+    "Stochastic Dyna-Q",
+    "Q-Learning",
+    "SARSA",
+    "First-Visit MC",
+]
+
+DYNAMIC_AGENT_OPTIONS = [
+    "Double DQN",
+    "Tabular Q-Learning",
+    "Static DP (Blind Baseline)",
+]
+
 
 @st.cache_resource
-def load_bundle(path="parking_demo_bundle.pkl"):
+def load_bundle(path=str(DEFAULT_BUNDLE_PATH)):
     if not os.path.exists(path):
         return None
     with open(path, "rb") as f:
@@ -30,7 +49,7 @@ def load_bundle(path="parking_demo_bundle.pkl"):
 
 def predict_dqn_q(feat, bundle):
     w = bundle["dqn_weights"]
-    if bundle["dqn_backend"] == "PyTorch":
+    if bundle.get("dqn_backend") == "PyTorch":
         z1 = feat @ w["net.0.weight"].T + w["net.0.bias"]
         h1 = np.maximum(0.0, z1)
         z2 = h1 @ w["net.2.weight"].T + w["net.2.bias"]
@@ -45,13 +64,58 @@ def predict_dqn_q(feat, bundle):
 
 
 def get_static_q_value(q_dict, state, n_actions=4):
-    if state in q_dict:
-        return np.asarray(q_dict[state], dtype=np.float64)
+    if isinstance(q_dict, dict) and state in q_dict:
+        arr = np.asarray(q_dict[state], dtype=np.float64)[:n_actions]
+        if len(arr) < n_actions:
+            arr = np.pad(arr, (0, n_actions - len(arr)))
+        return arr
     return np.zeros(n_actions, dtype=np.float64)
 
 
 def blend_q_vector(q1, q2, w_ql=0.5):
     return w_ql * q1 + (1.0 - w_ql) * q2
+
+
+# [EDIT 1] Unified resolver for all 5 static paradigms + legacy bundle keys
+def _resolve_static_table(bundle, map_name, kind):
+    sp = bundle.get("static_paradigms", {})
+    key_map = {
+        "ql": "ql_norm",
+        "sa": "sarsa_norm",
+        "dp": "dp",
+        "mc": "mc",
+        "dyna_q": "dyna_q",
+    }
+    sp_sub = sp.get(key_map[kind], {})
+    if isinstance(sp_sub, dict) and map_name in sp_sub:
+        return sp_sub[map_name]
+
+    if kind == "ql":
+        if "static_models" in bundle and map_name in bundle["static_models"]:
+            return bundle["static_models"][map_name].get("ql", {})
+        return bundle.get("q_ql_static", {})
+    if kind == "sa":
+        if "static_models" in bundle and map_name in bundle["static_models"]:
+            return bundle["static_models"][map_name].get("sa", {})
+        return bundle.get("q_sa_static", {})
+    return {}
+
+
+def get_static_q_by_algo(bundle, map_name, state, algo, w_ql=0.5, n_actions=4):
+    if algo == "Q-Learning":
+        return get_static_q_value(_resolve_static_table(bundle, map_name, "ql"), state, n_actions)
+    if algo == "SARSA":
+        return get_static_q_value(_resolve_static_table(bundle, map_name, "sa"), state, n_actions)
+    if algo == "DP (Value Iteration)":
+        return get_static_q_value(_resolve_static_table(bundle, map_name, "dp"), state, n_actions)
+    if algo == "First-Visit MC":
+        return get_static_q_value(_resolve_static_table(bundle, map_name, "mc"), state, n_actions)
+    if algo == "Stochastic Dyna-Q":
+        return get_static_q_value(_resolve_static_table(bundle, map_name, "dyna_q"), state, n_actions)
+
+    q_ql = get_static_q_value(_resolve_static_table(bundle, map_name, "ql"), state, n_actions)
+    q_sa = get_static_q_value(_resolve_static_table(bundle, map_name, "sa"), state, n_actions)
+    return blend_q_vector(q_ql, q_sa, w_ql)
 
 
 def get_shortest_path_cells(grid, start, goal):
@@ -102,6 +166,7 @@ def build_dynamic_features(grid, goal, c_pos, peds, p_dels):
         float(pdr), float(pdc), blk[0], blk[1], blk[2], blk[3]
     ], dtype=np.float32)
 
+
 def get_dynamic_tab_q(bundle, map_name, c_pos, peds):
     if len(peds) < 2:
         return np.zeros(5)
@@ -117,6 +182,7 @@ def get_dynamic_tab_q(bundle, map_name, c_pos, peds):
     return bundle["q_tab_dynamic"].get(ts, np.zeros(5))
 
 
+# [EDIT 2] Support Blind DP in Dynamic mode + all 5 paradigms in Static mode
 def compute_policy_grid(grid, map_name, bundle, scenario, agent_choice,
                         w_ql=0.5, cur_peds=None, cur_ped_deltas=None):
     rows, cols = len(grid), len(grid[0])
@@ -131,38 +197,28 @@ def compute_policy_grid(grid, map_name, bundle, scenario, agent_choice,
             for c in range(cols):
                 if grid[r][c] not in (".", "S"):
                     continue
-                if agent_choice == "Double DQN":
+                if agent_choice == "Static DP (Blind Baseline)":
+                    q_vals = get_static_q_by_algo(bundle, map_name, (r, c), "DP (Value Iteration)", n_actions=4)
+                    arrows = ACTION_ARROWS_4
+                elif agent_choice == "Double DQN":
                     feat = build_dynamic_features(grid, goal, (r, c), peds, p_dels)
                     q_vals = predict_dqn_q(feat, bundle)
-                    best_a = int(np.argmax(q_vals))
-                    policy_map[(r, c)] = (ACTION_ARROWS_5[best_a], True, float(np.max(q_vals)))
+                    arrows = ACTION_ARROWS_5
                 else:
                     q_vals = get_dynamic_tab_q(bundle, map_name, (r, c), peds)
-                    if np.allclose(q_vals, 0.0):
-                        policy_map[(r, c)] = ("·", False, 0.0)
-                    else:
-                        best_a = int(np.argmax(q_vals))
-                        policy_map[(r, c)] = (ACTION_ARROWS_5[best_a], True, float(np.max(q_vals)))
-    else:
-        if "static_models" in bundle and map_name in bundle["static_models"]:
-            q_ql = bundle["static_models"][map_name]["ql"]
-            q_sa = bundle["static_models"][map_name]["sa"]
-        else:
-            q_ql = bundle["q_ql_static"]
-            q_sa = bundle["q_sa_static"]
+                    arrows = ACTION_ARROWS_5
 
+                if np.allclose(q_vals, 0.0):
+                    policy_map[(r, c)] = ("·", False, 0.0)
+                else:
+                    best_a = int(np.argmax(q_vals))
+                    policy_map[(r, c)] = (arrows[best_a], True, float(np.max(q_vals)))
+    else:
         for r in range(rows):
             for c in range(cols):
                 if grid[r][c] not in (".", "S"):
                     continue
-                s = (r, c)
-                if agent_choice == "Q-Learning":
-                    q_vals = get_static_q_value(q_ql, s, 4)
-                elif agent_choice == "SARSA":
-                    q_vals = get_static_q_value(q_sa, s, 4)
-                else:
-                    q_vals = blend_q_vector(get_static_q_value(q_ql, s, 4),
-                                            get_static_q_value(q_sa, s, 4), w_ql)
+                q_vals = get_static_q_by_algo(bundle, map_name, (r, c), agent_choice, w_ql=w_ql, n_actions=4)
                 if np.allclose(q_vals, 0.0):
                     policy_map[(r, c)] = ("·", False, 0.0)
                 else:
@@ -184,7 +240,6 @@ def build_winding_patrol_paths(safe, opt_cells, max_len=11):
     paths, used = [], set()
 
     for _ in range(2):
-        # Pick an unused anchor, preferably near the optimal path
         start_candidates = [a for a in anchors if a not in used]
         if not start_candidates:
             start_candidates = anchors
@@ -204,7 +259,7 @@ def build_winding_patrol_paths(safe, opt_cells, max_len=11):
                     if nxt in opt_cells:
                         score += 2.2
                     if prev_dir is not None and (dr, dc) == prev_dir:
-                        score += 0.8  # smooth corridors with turns when needed
+                        score += 0.8
                     nbrs.append((score, (dr, dc), nxt))
             if not nbrs:
                 break
@@ -285,7 +340,6 @@ def build_wide_2d_zones(rows, cols, safe, opt_cells):
     """Create two broad overlapping 2D patrol zones covering the drivable parking lot."""
     if not safe:
         return [set(), set()]
-    # Sort cells along diagonal (r + c) so P1 focuses on upper/left 75% and P2 on lower/right 75%
     ordered = sorted(safe, key=lambda x: (x[0] + x[1], x[0], x[1]))
     n = len(ordered)
     cut1 = max(2, int(np.ceil(0.75 * n)))
@@ -311,18 +365,15 @@ def pick_2d_heading(pos, cur_heading, zone, opt_cells, car_pos, threat_bias, rng
 
     for dr, dc, nxt in valid:
         w = 1.0
-        # Smooth forward momentum; discourage immediate U-turn unless dead end
         if (dr, dc) == cur_heading:
             w += 1.8
         elif (dr, dc) == rev and len(valid) > 1:
             w *= 0.25
 
-        # Cross-path & pressure bias so pedestrians genuinely challenge the car's policy
         if threat_bias > 0.0:
             if nxt in opt_cells:
                 w += 1.6 * threat_bias
             nxt_car_dist = abs(nxt[0] - car_pos[0]) + abs(nxt[1] - car_pos[1])
-            # Gently steer toward the car's general area when mid-range (2..5 cells away)
             if 2 <= car_dist_now <= 5 and nxt_car_dist < car_dist_now and nxt_car_dist >= 1:
                 w += 2.4 * threat_bias
 
@@ -334,6 +385,7 @@ def pick_2d_heading(pos, cur_heading, zone, opt_cells, car_pos, threat_bias, rng
     return (valid[idx][0], valid[idx][1])
 
 
+# [EDIT 3] Route static episode rollout through get_static_q_by_algo
 def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensemble",
                            w_ql=0.5, slip_prob=0.15, dropout_rate=0.20,
                            handler="dead_reckoning", seed=42, max_steps=80):
@@ -349,21 +401,8 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
     total_ret = 0.0
     visit_counts = {start: 1}
 
-    if "static_models" in bundle and map_name in bundle["static_models"]:
-        q_ql = bundle["static_models"][map_name]["ql"]
-        q_sa = bundle["static_models"][map_name]["sa"]
-    else:
-        q_ql = bundle["q_ql_static"]
-        q_sa = bundle["q_sa_static"]
-
     def _get_q(s):
-        if policy_mode == "Q-Learning":
-            return get_static_q_value(q_ql, s, 4)
-        elif policy_mode == "SARSA":
-            return get_static_q_value(q_sa, s, 4)
-        else:
-            return blend_q_vector(get_static_q_value(q_ql, s, 4),
-                                  get_static_q_value(q_sa, s, 4), w_ql)
+        return get_static_q_by_algo(bundle, map_name, s, policy_mode, w_ql=w_ql, n_actions=4)
 
     history = [{
         "step": 0, "car": pos, "peds": [], "ped_deltas": [], "action": "START", "action_idx": None,
@@ -443,6 +482,7 @@ def rollout_static_episode(map_name, layout, bundle, policy_mode="Hybrid Ensembl
     return grid, [], [], history
 
 
+# [EDIT 4] Support Static DP (Blind Baseline) inside dynamic rollout
 def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
                             ped_mode="Wide 2D Free-Roam", threat_bias=0.45,
                             slip_prob=0.10, ped_pause_prob=0.15,
@@ -453,7 +493,6 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
     goal = next((r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "G")
 
     opt_cells = get_shortest_path_cells(grid, start, goal)
-    # Allow pedestrians on any drivable "." cell (excluding start/goal); spawn at dist >= 2 from start
     all_drivable = {
         (r, c) for r in range(rows) for c in range(cols)
         if grid[r][c] == "."
@@ -473,7 +512,8 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
     else:
         ped_paths, ped_zones = build_standard_1d_paths(rows, cols, safe, goal)
 
-    trials = 35 if prefer_yield else 1
+    is_blind_dp = (agent_type == "Static DP (Blind Baseline)")
+    trials = 1 if is_blind_dp else (35 if prefer_yield else 1)
     best_hist = None
     best_score = -1e9
 
@@ -487,7 +527,6 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
                 spawn_pool = sorted((ped_zones[i] & safe) - set(p_pos))
                 if not spawn_pool:
                     spawn_pool = sorted(ped_zones[i]) if ped_zones[i] else [goal]
-                # Prefer spawning somewhat near the optimal path so encounters happen naturally
                 near_opt = [x for x in spawn_pool if any(abs(x[0] - o[0]) + abs(x[1] - o[1]) <= 2 for o in opt_cells)]
                 pool = near_opt if (near_opt and threat_bias >= 0.2) else spawn_pool
                 p_pos.append(pool[int(rng.integers(len(pool)))])
@@ -521,6 +560,8 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
             return out
 
         def _q_for_state(c_pos, peds, p_dels):
+            if is_blind_dp:
+                return get_static_q_by_algo(bundle, map_name, c_pos, "DP (Value Iteration)", n_actions=4)
             if agent_type == "Double DQN":
                 return predict_dqn_q(build_dynamic_features(grid, goal, c_pos, peds, p_dels), bundle)
             return get_dynamic_tab_q(bundle, map_name, c_pos, peds)
@@ -569,7 +610,6 @@ def rollout_dynamic_episode(map_name, layout, bundle, agent_type="Double DQN",
 
             car = (nr, nc)
 
-            # Advance pedestrians
             if is_free_roam:
                 for i in range(2):
                     if rng.random() >= ped_pause_prob:
@@ -656,7 +696,6 @@ def render_step_figure(grid, ped_paths, ped_zones, history, frame_idx, title_lab
                 [0.78, 0.96, 0.85] if ch == "G" else [0.97, 0.98, 0.99]
             )
 
-    # Shade pedestrian patrol zones (2D wide zones or 1D/winding paths)
     if ped_paths:
         for p_path in ped_paths:
             for (pr, pc) in p_path:
@@ -681,7 +720,6 @@ def render_step_figure(grid, ped_paths, ped_zones, history, frame_idx, title_lab
             elif ch == "G":
                 ax_g.text(c, r, "BAY", color="#047857", ha="center", va="center", fontsize=7.5, fontweight="bold")
 
-    # Full-grid learned policy overlay
     if policy_map:
         occupied = {h["car"]} | set(h["peds"])
         font_sz = 12 if max(rows, cols) <= 8 else 9.5
@@ -699,17 +737,14 @@ def render_step_figure(grid, ped_paths, ped_zones, history, frame_idx, title_lab
                 ax_g.text(c, y_pos_txt, sym, color="#0F172A", ha="center", va="center",
                           fontsize=font_sz, fontweight="bold", alpha=0.68, zorder=3)
 
-    # Fixed/winding patrol route lines (only when not in 2D free-roam)
     for p_path in ped_paths:
         ax_g.plot([c for (_, c) in p_path], [r for (r, _) in p_path], color="#EA580C", linestyle="--", lw=1.5, alpha=0.65)
 
-    # Car trail
     trail = [item["car"] for item in history[:frame_idx + 1]]
     if len(trail) > 1:
         ty, tx = zip(*trail)
         ax_g.plot(tx, ty, color="#2563EB", lw=2.3, alpha=0.8)
 
-    # Pedestrian trails (subtle orange trace in 2D free-roam so you can see how wide they walked)
     if not ped_paths and h["peds"]:
         for idx_p in range(len(h["peds"])):
             ptrail = [item["peds"][idx_p] for item in history[:frame_idx + 1] if len(item["peds"]) > idx_p]
@@ -722,7 +757,6 @@ def render_step_figure(grid, ped_paths, ped_zones, history, frame_idx, title_lab
         wy, wx = zip(*wait_pts)
         ax_g.scatter(wx, wy, color="#7C3AED", s=95, marker="s", edgecolors="white", lw=0.8, zorder=4)
 
-    # Draw pedestrians + intended heading arrows
     ped_dels = h.get("ped_deltas", [(0, 0)] * len(h["peds"]))
     for idx_p, (pr, pc) in enumerate(h["peds"]):
         pdr, pdc = ped_dels[idx_p] if idx_p < len(ped_dels) else (0, 0)
@@ -787,6 +821,7 @@ if bundle is None:
     st.error("`parking_demo_bundle.pkl` not found! Please run Cell 14 in your Jupyter Notebook first to export trained models.")
     st.stop()
 
+# [EDIT 5A] Expanded sidebar options for all 5 static paradigms + Dynamic Blind Baseline
 with st.sidebar:
     st.header("Simulation Settings")
     scenario = st.radio(
@@ -797,7 +832,7 @@ with st.sidebar:
     show_policy = st.checkbox("🧭 Show Learned Policy Arrows", value=True)
 
     if scenario.startswith("Dynamic"):
-        agent_choice = st.selectbox("Agent", ["Double DQN", "Tabular Q-Learning"])
+        agent_choice = st.selectbox("Agent", DYNAMIC_AGENT_OPTIONS)
         ped_mode = st.selectbox(
             "Pedestrian Range / Behavior",
             [
@@ -812,11 +847,18 @@ with st.sidebar:
         )
         slip_prob = st.slider("Steering Slip Prob", 0.0, 0.30, 0.10, 0.05)
         ped_pause = st.slider("Pedestrian Pause Prob", 0.0, 0.50, 0.15, 0.05)
-        prefer_yield = st.checkbox("Auto-pick episode with threat & yield", value=True)
+        prefer_yield = st.checkbox(
+            "Auto-pick episode with threat & yield",
+            value=True,
+            disabled=(agent_choice == "Static DP (Blind Baseline)"),
+        )
         w_ql = 0.5
     else:
-        agent_choice = st.selectbox("Policy", ["Hybrid Ensemble", "Q-Learning", "SARSA"])
-        w_ql = st.slider("Hybrid Weight (w_QL)", 0.0, 1.0, 0.5, 0.1)
+        agent_choice = st.selectbox("Policy", STATIC_ALGO_OPTIONS)
+        w_ql = st.slider(
+            "Hybrid Weight (w_QL)", 0.0, 1.0, 0.5, 0.1,
+            disabled=(agent_choice != "Hybrid Ensemble"),
+        )
         slip_prob = st.slider("Steering Slip Prob", 0.0, 0.30, 0.15, 0.05)
         dropout_rate = st.slider("Sensor Dropout Rate", 0.0, 0.50, 0.20, 0.05)
         handler = st.selectbox("Dropout Handler", ["dead_reckoning", "forward_fill", "random"])
@@ -911,3 +953,22 @@ with st.expander("📋 View Full Step-by-Step Trajectory Log"):
         for x in history
     ])
     st.dataframe(df_log, use_container_width=True, hide_index=True)
+
+# [EDIT 5B] Built-in Benchmark Summary & Figures viewer from Cell 17-18
+with st.expander("📊 Benchmark Summary & Figures (Cell 17–18)"):
+    summary = bundle.get("final_benchmark_summary", {})
+    if summary.get("static_table"):
+        st.markdown("**1. Static 5-Paradigm Benchmark (1,000-ep Shared-Seed Evaluation)**")
+        st.dataframe(pd.DataFrame(summary["static_table"]), use_container_width=True, hide_index=True)
+    if summary.get("dynamic_wide2d_table"):
+        st.markdown("**2. Wide-2D Dynamic Pedestrian Benchmark**")
+        st.dataframe(pd.DataFrame(summary["dynamic_wide2d_table"]), use_container_width=True, hide_index=True)
+
+    fig1_p = BASE_DIR / "fig_static_paradigms.png"
+    fig2_p = BASE_DIR / "fig_dynamic_comparison.png"
+    if fig1_p.exists() or fig2_p.exists():
+        fc1, fc2 = st.columns(2)
+        if fig1_p.exists():
+            fc1.image(str(fig1_p), caption="Static Paradigms Comparison", use_container_width=True)
+        if fig2_p.exists():
+            fc2.image(str(fig2_p), caption="Dynamic Wide-2D Comparison", use_container_width=True)
