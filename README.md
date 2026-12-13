@@ -12,7 +12,7 @@
 | 1 | Teo Hong Yu | 26WMR12548 | Project Lead, MDP Environment Architecture & System Integration |
 | 2 | Ko Yi Chao | 26WMR12497 | Static Multi-Paradigm RL Algorithms & Sample-Efficiency Analysis |
 | 3 | Teh Kok Yao | 26WMR12545 | Dynamic Pedestrian Avoidance & Function Approximation (Double DQN) |
-| 4 | Teong Kai Zhe | 26WMRxxxxx | Interactive Streamlit Prototype, Visualization & Report Compilation |
+| 4 | Teong Kai Zhe | 26WMR12549 | Interactive Streamlit Prototype, Visualization & Report Compilation |
 
 ---
 
