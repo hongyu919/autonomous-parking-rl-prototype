@@ -4,7 +4,7 @@
 **Programme:** Bachelor in Data Science (RDSY2S2) — Tutorial Group G4  
 **Tutor:** Assoc. Prof. Dr. Goh Chin Pang  
 ## Live Interactive Prototype
-- **Streamlit Web App:** [Launch Interactive Parking RL Demo](https://你的链接.streamlit.app](https://autonomous-parking-rl-prototype-jfp2ogtwbqwa4nbmp2ynxb.streamlit.app/)
+- **Streamlit Web App:** [Launch Interactive Parking RL Demo](https://autonomous-parking-rl-prototype-jfp2ogtwbqwa4nbmp2ynxb.streamlit.app/)
   
 ## Team Members
 | No. | Name | Student ID | Role |
